@@ -1,6 +1,7 @@
 #include "greatest.h"
 
 extern SUITE(tune_suite);
+extern SUITE(yolo_suite);
 extern SUITE(direct_suite);
 extern SUITE(mode_suite);
 extern SUITE(gain_suite);
@@ -11,6 +12,7 @@ int main(int argc, char **argv)
 {
     GREATEST_MAIN_BEGIN();
     RUN_SUITE(tune_suite);
+    RUN_SUITE(yolo_suite);
     RUN_SUITE(direct_suite);
     RUN_SUITE(mode_suite);
     RUN_SUITE(gain_suite);
