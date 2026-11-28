@@ -317,6 +317,37 @@ TEST bad_output_refused_logged_once(void)
     PASS();
 }
 
+/* The trailer is floats: NaN, inf, 1e30 or a fraction as a head count or a
+ * size is refused, not cast to int (UB). */
+TEST trailer_not_an_int_refused(void)
+{
+    static hal_yolo_t y;
+    rss_ivs_jzdl_param_t p;
+    rss_ivs_detect_result_t r;
+    size_t len;
+    const yv_head_t *hs[] = {&two32, &two16};
+    float *out = pack(hs, 2, &len);
+    const float bad[] = {NAN, INFINITY, -INFINITY, 1e30f, -1e30f, 2.5f, 0.0f};
+    const size_t at[] = {len - 1, len - 2, len - 3, len - 4}; /* count, c, gw, gh */
+
+    param(&p, 0.5f, 0.45f);
+    for (size_t a = 0; a < sizeof(at) / sizeof(at[0]); a++) {
+        for (size_t b = 0; b < sizeof(bad) / sizeof(bad[0]); b++) {
+            float keep = out[at[a]];
+
+            ASSERT_EQ_FMT(RSS_OK, hal_yolo_init(&y, &p, YV_TWO_W, YV_TWO_H), "%d");
+            out[at[a]] = bad[b];
+            ASSERT_EQ(RSS_ERR, hal_yolo_run(&y, out, len, 640, 360, &r));
+            ASSERT_EQ_FMT(0, r.count, "%d");
+            out[at[a]] = keep;
+        }
+    }
+    ASSERT_EQ_FMT(RSS_OK, hal_yolo_init(&y, &p, YV_TWO_W, YV_TWO_H), "%d");
+    ASSERT_EQ(RSS_OK, hal_yolo_run(&y, out, len, 640, 360, &r)); /* restored */
+    free(out);
+    PASS();
+}
+
 /* A JZDL head has 3 anchors. With the wrong num_classes, persondet-style
  * heads (3 x (5 + 3) = 24 channels here) would also fit 2 x (5 + 7): that
  * must be refused (logged once), not decoded as garbage. */
@@ -500,6 +531,7 @@ SUITE(yolo_suite)
     RUN_TEST(per_head_with_letterbox);
     RUN_TEST(bad_heads_refused);
     RUN_TEST(bad_output_refused_logged_once);
+    RUN_TEST(trailer_not_an_int_refused);
     RUN_TEST(wrong_num_classes_refused);
     RUN_TEST(results_capped);
     RUN_TEST(preprocess_must_match_the_backend);

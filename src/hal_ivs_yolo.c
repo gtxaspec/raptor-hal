@@ -127,20 +127,33 @@ static int head_setup(const hal_yolo_t *y, hal_yolo_head_t *h, int gh, int gw, i
     return 0;
 }
 
+/* a trailer value as an int, compared as a float before the cast: NaN, inf
+ * or 1e30 there would be UB in the cast, a fraction is not a size */
+static int trailer_int(float v, int *i)
+{
+    if (!(v >= 1.0f && v <= 65536.0f))
+        return -1;
+    *i = (int)v;
+    return (float)*i == v ? 0 : -1;
+}
+
 /* read the trailer once; the layout is fixed for a model */
 static int parse_heads(hal_yolo_t *y, const float *out, size_t n)
 {
     int nh;
     size_t t, sum = 0;
 
-    if (n < 4)
+    if (n < 4 || trailer_int(out[n - 1], &nh))
         return -1;
-    nh = (int)out[n - 1];
-    if (nh < 1 || nh > HAL_YOLO_MAX_HEADS || n < (size_t)(3 * nh + 1))
+    if (nh > HAL_YOLO_MAX_HEADS || n < (size_t)(3 * nh + 1))
         return -1;
     t = n - 1 - 3 * (size_t)nh;
     for (int k = 0; k < nh; k++) {
-        int gh = (int)out[t + 3 * k], gw = (int)out[t + 3 * k + 1], c = (int)out[t + 3 * k + 2];
+        int gh, gw, c;
+
+        if (trailer_int(out[t + 3 * k], &gh) || trailer_int(out[t + 3 * k + 1], &gw) ||
+            trailer_int(out[t + 3 * k + 2], &c))
+            return -1;
         /* JZDL heads have 3 anchors: without this, persondet's 18 channels
          * (3 x (5 + 1)) pass as 2 x (5 + 4) when num_classes is 4 */
         if (c != HAL_YOLO_MAX_ANCHORS * (5 + y->num_classes) ||
