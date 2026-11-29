@@ -653,8 +653,10 @@ static void enc_name(uint8_t *p, const char *s, int L)
 /* the factor of the Normalize op whose output is name: its type-30 record in the parameter area,
  * found by the names it carries: int32 30, "Normalize", the output name twice, then int32 1,
  * int32 2, a byte, nb, 24 bytes, nb bytes (zero in the ReLU kind), then 1, 2, ..., [33] 32,
- * [37] nb / 4 equal floats. The offsets follow the name length (148 to nb for a 57-byte name) */
-static float type30(const uint8_t *b, long n, const char *name)
+ * [37] nb / 4 floats: one factor on the c real channels, then zero padding lanes when c is not a
+ * multiple of 32 (40 channels store 64 floats, 1.0 x 40 then 0 x 24). The offsets follow the name
+ * length (148 to nb for a 57-byte name) */
+static float type30(const uint8_t *b, long n, const char *name, int c)
 {
 	int L = (int)strlen(name);
 	long plen = 4 + 13 + 2 * (4 + L), o = -1, nb;
@@ -681,10 +683,12 @@ static float type30(const uint8_t *b, long n, const char *name)
 	if (nb <= 0 || nb > 4096 || o + 37 + nb > n || rd32(b + o) != 1 || rd32(b + o + 4) != 2 ||
 	    rd32(b + o + 33) != 32)
 		DIE("Normalize %s: type-30 record: unexpected layout", name);
+	if (c <= 0 || c > nb / 4)
+		DIE("Normalize %s: %d channels, %ld factors", name, c, nb / 4);
 	memcpy(&a, b + o + 37, 4);
 	for (long i = 1; i < nb / 4; i++) {
 		memcpy(&v, b + o + 37 + 4 * i, 4);
-		if (v != a)
+		if (i < c ? v != a : v != 0.0f)
 			DIE("Normalize %s: per-channel factors differ", name);
 	}
 	if (!(a > 1e-3f && a < 1e3f))
@@ -693,9 +697,9 @@ static float type30(const uint8_t *b, long n, const char *name)
 }
 
 /* a SiLU-kind conv's nnaeng node: weights [ky][kx][oc][ic] over the input's real channels. The
- * record's input chunks of 32 lanes follow the input's layout as venus stores it (a concat of two
- * 16-channel tensors is two chunks of 16), given by nch / chk; the stem's record is a 1x1 over
- * 6 chunks: chunk kx, lane 4 ky + c (RGBA) */
+ * record's input chunks of 32 lanes follow the input's layout as venus stores it (an implicit
+ * concat of two 16-channel tensors is two chunks of 16; an explicit Concat's output is plain), given
+ * by nch / chk; the stem's record is a 1x1 over 6 chunks: chunk kx, lane 4 ky + c (RGBA) */
 static struct nna_node *silu_node(int ri, int oc, int ic, int k, int st, int pad, int padval, int stem, int nch,
 				   const int *chk)
 {
@@ -882,7 +886,7 @@ static void load_graph_bin(const char *path)
 			 * record. Codes centre on 128 in the SiLU kind, on 0 in the ReLU kind (as in G_CAT) */
 			if (nin != 1)
 				DIE("Normalize %s: %d inputs", S[i + 1].s, nin);
-			g.op = G_NORM, g.zp = silu_model && !qr_model ? 128 : 0, g.ca[0] = type30(b, n, S[i + 1].s);
+			g.op = G_NORM, g.zp = silu_model && !qr_model ? 128 : 0, g.ca[0] = type30(b, n, S[i + 1].s, chn[ins[0]]);
 			chn[out] = chn[ins[0]];
 			chunks_copy(out, ins[0]);
 		} else if (!strcmp(ty, "Convolution")) {
@@ -978,11 +982,13 @@ static void load_graph_bin(const char *path)
 			if (nin < 2 || nin > 4)
 				DIE("Concat %s: %d inputs", S[i + 1].s, nin);
 			g.op = G_CAT, g.nin = nin, g.crec = kcat++;
-			chn[out] = 0, nchk[out] = 0;
-			for (int k = 0; k < nin; k++) {
+			chn[out] = 0;
+			for (int k = 0; k < nin; k++)
 				g.in[k] = ins[k], chn[out] += chn[ins[k]];
-				chunks_append(out, ins[k]);
-			}
+			/* an explicit Concat writes a plain tensor: its channels packed, in 32-lane chunks (a
+			 * conv's W reads 72 + 128 as 200 dense channels, not 72 padded to 96). Only venus's
+			 * implicit concat, a conv with several inputs, keeps the inputs' chunks */
+			chunks_conv(out, chn[out]);
 			/* the op's own record; else the header's records in op order (load_bin) */
 			if (cat_rec(b, n, e, nin, g.ca, &g.zp)) {
 				if (g.crec >= ncat || cat_n[g.crec] != nin)
