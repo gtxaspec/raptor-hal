@@ -120,6 +120,10 @@ struct qrec {
 static struct qrec rec[MAXREC];
 static int nrec;
 static float cat_a[MAXCAT][4];
+/* the QR kind: a YOLOv5-shape model with ReLU / ReLU6 (no SiLU tables). Its graph is the SiLU
+ * kind's (6x6/2 stem on RGBA, 5x5 pools, UpSample, Normalize, venus's input chunks), its requant
+ * the QSUM one: q = clamp(floor((S << sh) + B) / T) + 128) from the record's B / T */
+static int qr_model;
 /* the header's name key: name byte i is stored XOR NAMEKEY[i % 9] (a 9-byte cycle, recovered
  * from known tensor names) */
 static const uint8_t NAMEKEY[9] = { 0xf4, 0x36, 0xa5, 0x3e, 0x96, 0x7c, 0xce, 0x94, 0xe8 };
@@ -789,6 +793,8 @@ static void load_graph_bin(const char *path)
 	static int chn[MAXTENS], upsrc[MAXTENS];
 	int ncatx = 0, silu_model = 0;	/* implicit concats (a conv with several inputs); a SiLU stem */
 
+	qr_model = 0;
+
 	if (!fp || fseek(fp, 0, SEEK_END) || (n = ftell(fp)) <= 0)
 		DIE("cannot read %s", path);
 	rewind(fp);
@@ -876,7 +882,7 @@ static void load_graph_bin(const char *path)
 			 * record. Codes centre on 128 in the SiLU kind, on 0 in the ReLU kind (as in G_CAT) */
 			if (nin != 1)
 				DIE("Normalize %s: %d inputs", S[i + 1].s, nin);
-			g.op = G_NORM, g.zp = silu_model ? 128 : 0, g.ca[0] = type30(b, n, S[i + 1].s);
+			g.op = G_NORM, g.zp = silu_model && !qr_model ? 128 : 0, g.ca[0] = type30(b, n, S[i + 1].s);
 			chn[out] = chn[ins[0]];
 			chunks_copy(out, ins[0]);
 		} else if (!strcmp(ty, "Convolution")) {
@@ -891,8 +897,10 @@ static void load_graph_bin(const char *path)
 				DIE("conv %s: record not understood", S[i + 1].s);
 			/* the SiLU kind (the model's, from its stem: a 6x6 on RGBA with a SiLU table, output zero
 			 * point 128); heads are float out */
-			if (first)
-				silu_model = k == 6 && r->silu && (zp >> 16 & 0xffff) == 128;
+			if (first) {
+				silu_model = k == 6 && in_c == 4 && (r->silu ? (zp >> 16 & 0xffff) == 128 : r->nic == 6);
+				qr_model = silu_model && !r->silu;
+			}
 			silu = silu_model && strncmp(S[kix].s, "Convolution/base_i8of", 21);
 			if (silu && (pd[0] != pd[1] || pd[0] != pd[2] || pd[0] != pd[3]))
 				DIE("conv %s: pads %d %d %d %d", S[i + 1].s, pd[0], pd[1], pd[2], pd[3]);
@@ -923,7 +931,7 @@ static void load_graph_bin(const char *path)
 				first = 0;
 				g.op = G_STEM, g.in[0] = 0, g.oc = oc;
 			} else if (!strncmp(S[kix].s, "Convolution/base_i8of", 21)) {
-				g.op = G_HEAD, g.oc = oc, g.ic = chn[g.in[0]];
+				g.op = G_HEAD, g.oc = oc, g.ic = chn[g.in[0]], g.k = k, g.stride = st, g.pad = pd[0];
 				if (nouts == 4)
 					DIE("more than 4 heads");
 				/* conv_op reads the record's W as one plain tensor */
@@ -931,7 +939,7 @@ static void load_graph_bin(const char *path)
 					DIE("head %s: its input is not a plain tensor", S[i + 1].s);
 				outs[nouts++] = out;
 			} else if (silu) {
-				if (!r->silu)
+				if (!r->silu && !qr_model)
 					DIE("conv %s: record %d has no SiLU table", S[i + 1].s, g.rec);
 				g.op = G_CONV, g.oc = oc, g.ic = chn[g.in[0]], g.k = k, g.stride = st, g.pad = g.padb = pd[0];
 				{
@@ -1683,14 +1691,30 @@ static void silu_conv(int i, const struct gnode *g, const struct tensor *x, stru
 		int oh, ow;
 
 		memset(&rq, 0, sizeof(rq));
-		rq.B = r->B, rq.Fl = r->fl, rq.q = o->u8, rq.ps = ops;
+		rq.q = o->u8, rq.ps = ops;
+		if (qr_model && r->sh == 2) {		/* the NNA's QSUM requant (x4) */
+			rq.bt = r->bt;
+			if (nna_conv(&be, x->u8, x->h, x->w, x->c, ips, nd, NULL, &rq, &oh, &ow) || oh != OH || ow != OW)
+				DIE("rec %d: nna_conv failed (%dx%d, want %dx%d)", g->rec, oh, ow, OH, OW);
+		} else if (qr_model) {			/* another shift: the sums back, the CPU requantizes */
+			int32_t *S = xmalloc(sizeof(int32_t) * (size_t)(npx * oc));
+
+			if (nna_conv(&be, x->u8, x->h, x->w, x->c, ips, nd, S, NULL, &oh, &ow) || oh != OH || ow != OW)
+				DIE("rec %d: nna_conv failed (%dx%d, want %dx%d)", g->rec, oh, ow, OH, OW);
+			for (long k = 0; k < npx * oc; k++)
+				o->u8[k / oc * ops + k % oc] = qsum(S[k], r->bt[64 * (k % oc / 32) + k % oc % 32],
+								    r->bt[64 * (k % oc / 32) + 32 + k % oc % 32], r->sh);
+			free(S);
+		} else {
+			rq.B = r->B, rq.Fl = r->fl;
 #ifdef ONNA_MXU3
-		rq.vrq = vrq_of(i, r, oc, oc == 16 && ops == 32);	/* not a 32-channel conv */
-		if (!be.direct)
+			rq.vrq = vrq_of(i, r, oc, oc == 16 && ops == 32);	/* not a 32-channel conv */
+			if (!be.direct)
 #endif
-			rq.lut = rec_lut(g->rec);
-		if (nna_conv(&be, x->u8, x->h, x->w, x->c, ips, nd, NULL, &rq, &oh, &ow) || oh != OH || ow != OW)
-			DIE("rec %d: nna_conv failed (%dx%d, want %dx%d)", g->rec, oh, ow, OH, OW);
+				rq.lut = rec_lut(g->rec);
+			if (nna_conv(&be, x->u8, x->h, x->w, x->c, ips, nd, NULL, &rq, &oh, &ow) || oh != OH || ow != OW)
+				DIE("rec %d: nna_conv failed (%dx%d, want %dx%d)", g->rec, oh, ow, OH, OW);
+		}
 	}
 	if (!use_nna || check) {
 		int32_t *S = malloc(sizeof(int32_t) * (size_t)(npx * oc));
@@ -1699,7 +1723,12 @@ static void silu_conv(int i, const struct gnode *g, const struct tensor *x, stru
 		if (!S || !q)
 			DIE("out of memory");
 		silu_sums(nd, x->u8, x->h, x->w, ips, S);
-		nna_requant_lut(S, (int)npx, oc, r->B, r->fl, rec_lut(g->rec), q);
+		if (qr_model)
+			for (long k = 0; k < npx * oc; k++)
+				q[k] = qsum(S[k], r->bt[64 * (k % oc / 32) + k % oc % 32], r->bt[64 * (k % oc / 32) + 32 + k % oc % 32],
+					    r->sh);
+		else
+			nna_requant_lut(S, (int)npx, oc, r->B, r->fl, rec_lut(g->rec), q);
 		if (use_nna) {
 			for (long k = 0; k < npx * oc; k++)
 				if (q[k] != o->u8[k / oc * ops + k % oc])
