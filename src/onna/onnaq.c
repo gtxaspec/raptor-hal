@@ -108,6 +108,10 @@ struct qrec {
 	int32_t *bt;		/* per block: B[32], T[32] */
 	float *fl;		/* per oc: the head factor (the T slot read as float) */
 	int sh;			/* requant: q = floor(((S << sh) + B) / T) + 128; sh from the op list, 2 (x4) by default */
+	int fq;			/* float requant, q = clamp(rint(f32(S + B) * F), 0, 255), F = the T slot read as a
+				 * float (fl): a stem record with shift 0 (a fused Clip/ReLU6 first layer, e.g. a
+				 * YOLOv5 Conv(k=3, s=2) stem). On the NNA: the SiLU kind's LUT requant (B, fl) with
+				 * a clamp table as lut */
 	/* SiLU kind (yolov5n): the requant is venus's float one, q = lut[rint(f32(S + B) * Fl)] through
 	 * the record's 32-segment SiLU table (nnacpu.h); the T slot is Fl */
 	int silu;		/* the record has a SiLU table (heads and QSUM records have none) */
@@ -786,6 +790,33 @@ static int chunks_dense(int t, int c)
 	return s == c;
 }
 
+/* a QSUM conv / head that reads venus's implicit concat: its record has one W input chunk per
+ * concat input (each padded to 32 lanes, e.g. 12 + 12 as 2 chunks), but the concat runs as one
+ * plain tensor. Rewrite the record's W once into the plain layout (ic channels packed, 32-lane
+ * chunks), so the CPU sums and the NNA read the tensor as it is */
+static void rec_plain(int ri, int t, int ic)
+{
+	struct qrec *r = &rec[ri];
+	int roc = 32 * r->nob, nic = (ic + 31) / 32, taps = r->kh * r->kw, lanes = 32 * r->nic, s = 0;
+	int8_t *w;
+
+	if (chunks_dense(t, ic))
+		return;
+	for (int i = 0; i < nchk[t]; i++)
+		s += chk[t][i];
+	if (r->dw || nchk[t] != r->nic || s != ic)
+		DIE("conv record %d: %d input chunks (%d channels), the graph has %d chunks of %d", ri, r->nic,
+		    lanes, nchk[t], s);
+	w = xcalloc((size_t)taps * roc * 32 * nic, 1);
+	for (int tp = 0; tp < taps; tp++)
+		for (int o = 0; o < roc; o++)
+			for (int ck = 0, c0 = 0; ck < nchk[t]; c0 += chk[t][ck++])
+				for (int i = 0; i < chk[t][ck]; i++)
+					w[((long)tp * roc + o) * 32 * nic + c0 + i] = r->wq[((long)tp * roc + o) * lanes + 32 * ck + i];
+	free(r->wq);
+	r->wq = w, r->nic = nic;
+}
+
 static void load_graph_bin(const char *path)
 {
 	FILE *fp = fopen(path, "rb");
@@ -933,7 +964,25 @@ static void load_graph_bin(const char *path)
 				g.nn = silu_node(g.rec, oc, in_c, k, st, pd[0], zp & 0xffff, 1, 0, NULL);
 			} else if (first) {			/* the stem: 3x3/2 on the image */
 				first = 0;
-				g.op = G_STEM, g.in[0] = 0, g.oc = oc;
+				/* pads (top, bottom, left, right): 0 1 0 1 (our T31-style exports) or 1 1 1 1
+				 * (PyTorch autopad, e.g. a YOLOv5 Conv(k=3, s=2) stem) */
+				if (k != 3 || st != 2 || pd[0] != pd[2] || pd[1] != pd[3] || pd[0] > 1 || pd[1] > 1)
+					DIE("stem %s: k %d stride %d pads %d %d %d %d", S[i + 1].s, k, st, pd[0], pd[1],
+					    pd[2], pd[3]);
+				g.op = G_STEM, g.in[0] = 0, g.oc = oc, g.pad = pd[0], g.padb = pd[1];
+				if (sh == 0) {
+					struct qrec *fr = &rec[g.rec];
+
+					fr->fq = 1, fr->sh = 0;
+					fr->B = xmalloc(sizeof(int32_t) * 32 * (size_t)fr->nob);
+					for (int c = 0; c < 32 * fr->nob; c++)
+						fr->B[c] = fr->bt[64 * (c / 32) + c % 32];
+					fr->lut = xmalloc(NNA_SILU_LUT);	/* lut[t + 1], t clipped to -1..32767 */
+					for (int t = -1; t < NNA_SILU_LUT - 1; t++)
+						fr->lut[t + 1] = (uint8_t)(t < 0 ? 0 : t > 255 ? 255 : t);
+				}
+				else if (sh != 2)
+					DIE("stem %s: requant shift %d", S[i + 1].s, sh);
 			} else if (!strncmp(S[kix].s, "Convolution/base_i8of", 21)) {
 				g.op = G_HEAD, g.oc = oc, g.ic = chn[g.in[0]], g.k = k, g.stride = st, g.pad = pd[0];
 				if (nouts == 4)
@@ -941,6 +990,8 @@ static void load_graph_bin(const char *path)
 				/* conv_op reads the record's W as one plain tensor */
 				if (silu_model && !chunks_dense(g.in[0], g.ic))
 					DIE("head %s: its input is not a plain tensor", S[i + 1].s);
+				if (!silu_model)
+					rec_plain(g.rec, g.in[0], g.ic);
 				outs[nouts++] = out;
 			} else if (silu) {
 				if (!r->silu && !qr_model)
@@ -967,6 +1018,8 @@ static void load_graph_bin(const char *path)
 				if (k != r->kh || st < 1 || st > 2 || pd[0] != pd[2] || pd[1] != pd[3])
 					DIE("conv %s: k %d (W %d), stride %d, pads %d %d %d %d", S[i + 1].s, k, r->kh, st,
 					    pd[0], pd[1], pd[2], pd[3]);
+				if (!r->dw)
+					rec_plain(g.rec, g.in[0], ic);
 			}
 			chn[out] = g.op == G_HEAD ? 0 : oc;
 			chunks_conv(out, oc);
@@ -1323,6 +1376,21 @@ static uint8_t qsum(int64_t S, int32_t B, int32_t Tv, int sh)
 	return (uint8_t)(q < 0 ? 0 : q > 255 ? 255 : q);
 }
 
+/* channel c's requant of sum S: the float form (fq) or the QSUM one */
+static uint8_t rq1(const struct qrec *r, int64_t S, int c)
+{
+	int32_t B = r->bt[64 * (c / 32) + c % 32], Tv = r->bt[64 * (c / 32) + 32 + c % 32];
+
+	if (r->fq) {
+		float F, v;
+
+		memcpy(&F, &Tv, sizeof(F));
+		v = rintf((float)(S + B) * F);
+		return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+	}
+	return qsum(S, B, Tv, r->sh);
+}
+
 static const int8_t STEM[32][3] = {	/* stem slot -> c, ky, kx (-1: unused) */
 	{0, 0, 0}, {1, 0, 0}, {2, 0, 0}, {0, 1, 0}, {0, 0, 1}, {1, 0, 1}, {2, 0, 1}, {1, 1, 0},
 	{0, 0, 2}, {1, 0, 2}, {2, 0, 2}, {2, 1, 0}, {0, 1, 1}, {1, 1, 1}, {2, 1, 1}, {-1, 0, 0},
@@ -1330,9 +1398,10 @@ static const int8_t STEM[32][3] = {	/* stem slot -> c, ky, kx (-1: unused) */
 	{0, 2, 2}, {1, 2, 2}, {2, 2, 2}, {-1, 0, 0}, {0, 1, 2}, {1, 1, 2}, {2, 1, 2}, {-1, 0, 0},
 };
 
-/* the stem's 32-byte pixels (3x3/2, pad bottom/right 1) into f (OH x OW x 32, zeroed once: the
- * unused slots are never written). Interior pixels: 27 bytes at fixed offsets from the window */
-static void stem_f(const uint8_t *rgb, int H, int W, uint8_t *f)
+/* the stem's 32-byte pixels (3x3/2; pad pt = 0 or 1 top/left, bottom/right as needed) into f
+ * (OH x OW x 32, zeroed once: the unused slots are never written). The window at (y, x) starts at
+ * (2y - pt, 2x - pt). Interior pixels: 27 bytes at fixed offsets from the window */
+static void stem_f(const uint8_t *rgb, int H, int W, int pt, uint8_t *f)
 {
 	int OH = H / 2, OW = W / 2, off[32], slot[32], n = 0, unrolled;
 
@@ -1350,11 +1419,15 @@ static void stem_f(const uint8_t *rgb, int H, int W, uint8_t *f)
 		unrolled = u[slot[k]][0] >= 0 && off[k] == u[slot[k]][0] * 3 * W + u[slot[k]][1];
 	}
 	for (int y = 0; y < OH; y++) {
-		const uint8_t *row = rgb + 2L * y * W * 3;
-		uint8_t *d = f + (long)y * OW * 32;
-		int xe = 2 * y + 2 < H ? OW - 1 : 0;	/* the last row and column take the checked path */
+		int iy = 2 * y - pt;
+		/* windows wholly inside the frame, x in [x0, xe), take the fast path; the rest are checked */
+		int in = iy >= 0 && iy + 2 < H, x0 = pt, xe = in ? (W - 3 + pt) / 2 + 1 : pt;
+		const uint8_t *row = in ? rgb + ((long)iy * W - pt) * 3 : rgb;
+		uint8_t *d = f + ((long)y * OW + x0) * 32;
 
-		for (int x = 0; x < xe; x++, d += 32) {
+		if (xe > OW)
+			xe = OW;
+		for (int x = x0; x < xe; x++, d += 32) {
 			const uint8_t *s = row + 6L * x, *s1 = s + 3L * W, *s2 = s1 + 3L * W;
 
 			if (unrolled) {	/* the STEM table, spelled out */
@@ -1371,12 +1444,17 @@ static void stem_f(const uint8_t *rgb, int H, int W, uint8_t *f)
 					d[slot[k]] = s[off[k]];
 			}
 		}
-		for (int x = xe; x < OW; x++, d += 32)
+		for (int x = 0; x < OW; x++) {
+			if (x >= x0 && x < xe)
+				continue;
+			d = f + ((long)y * OW + x) * 32;
 			for (int i = 0; i < 32; i++) {
-				int c = STEM[i][0], iy = 2 * y + STEM[i][1], ix = 2 * x + STEM[i][2];
+				int c = STEM[i][0], yy = iy + STEM[i][1], xx = 2 * x - pt + STEM[i][2];
 
-				d[i] = c >= 0 && iy < H && ix < W ? rgb[((long)iy * W + ix) * 3 + c] : 0;
+				d[i] = c >= 0 && yy >= 0 && yy < H && xx >= 0 && xx < W ?
+				       rgb[((long)yy * W + xx) * 3 + c] : 0;
 			}
+		}
 	}
 }
 
@@ -1428,7 +1506,7 @@ static void qsum_all(const struct qrec *r, const int64_t *S, long npx, int oc, u
 {
 	for (long p = 0; p < npx; p++)
 		for (int c = 0; c < oc; c++)
-			q[p * oc + c] = qsum(S[p * oc + c], r->bt[64 * (c / 32) + c % 32], r->bt[64 * (c / 32) + 32 + c % 32], r->sh);
+			q[p * oc + c] = rq1(r, S[p * oc + c], c);
 }
 
 /* per-channel byte -> byte table: q(w x) */
@@ -1438,8 +1516,7 @@ static uint8_t *pc_table(const struct qrec *r, int oc, int tap)
 
 	for (int c = 0; c < oc; c++)
 		for (int x = 0; x < 256; x++)
-			t[c * 256 + x] = qsum((int64_t)r->wq[(long)tap * 32 * r->nob + c] * x, r->bt[64 * (c / 32) + c % 32],
-					      r->bt[64 * (c / 32) + 32 + c % 32], r->sh);
+			t[c * 256 + x] = rq1(r, (int64_t)r->wq[(long)tap * 32 * r->nob + c] * x, c);
 	return t;
 }
 
@@ -1488,8 +1565,10 @@ static void conv_op(const struct gnode *g, const struct qrec *r, const uint8_t *
 	int64_t *S = NULL;
 	int nna = use_nna;
 	/* raw: the NNA returns the sums and the CPU finishes: a head (float out), or a conv whose
-	 * requant shift is not the NNA QSUM's x4 (sh != 2) */
-	int raw = head || r->sh != 2;
+	 * requant shift is not the NNA QSUM's x4 (sh != 2), except a float-requant stem (fq) with no
+	 * table after it, which requantizes in the read-back */
+	int fqrq = r->fq && !g->post && !head;
+	int raw = head || (r->sh != 2 && !fqrq);
 	/* A/B switches for the T41 reset hunt: keep a kind of conv on the CPU (as before 2445800).
 	 * ONNA_CPU_RAW=1: the non-head convs with sh != 2; ONNA_CPU_S2=1: stride-2 and
 	 * bottom/right-only padded convs. Read once */
@@ -1560,6 +1639,8 @@ static void conv_op(const struct gnode *g, const struct qrec *r, const uint8_t *
 			nd.wq = wtrim[g->rec];
 		}
 		rq.q = o->u8, rq.bt = r->bt, rq.post = g->post, rq.ps = ops;
+		if (fqrq)
+			rq.bt = NULL, rq.B = r->B, rq.Fl = r->fl, rq.lut = r->lut;
 		if (nna_conv(&be, src, Hs, Ws, C, ips, &nd, S32, raw ? NULL : &rq, &oh, &ow) || oh != OH || ow != OW)
 			DIE("rec %d: nna_conv failed (%dx%d, want %dx%d)", g->rec, oh, ow, OH, OW);
 		if (raw && !head) {			/* requant with this layer's shift, then its table */
@@ -1570,7 +1651,7 @@ static void conv_op(const struct gnode *g, const struct qrec *r, const uint8_t *
 
 					if (check && s != S[p * oc + c])
 						DIE("rec %d (raw): sum differs at px %ld oc %d", g->rec, p, c);
-					q = qsum(s, r->bt[64 * (c / 32) + c % 32], r->bt[64 * (c / 32) + 32 + c % 32], r->sh);
+					q = rq1(r, s, c);
 					o->u8[p * oc + c] = g->post ? g->post[q] : q;
 				}
 			free(S32);
@@ -1899,7 +1980,7 @@ static void run_op(int i)
 				f = stem_buf;
 				memset(f, 0, (size_t)(x->h / 2) * (x->w / 2) * 32);
 			}
-			stem_f(x->u8, x->h, x->w, f);
+			stem_f(x->u8, x->h, x->w, g->pad, f);
 
 			g1.k = 1, g1.pad = 0;
 			if (r->dw || r->nic != 1 || r->kh != 1)
