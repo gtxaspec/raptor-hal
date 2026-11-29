@@ -7,6 +7,9 @@ Open runtime for Ingenic JZDL models (the format of `libjzdl.m.so`), used by
   samples) with output bit-identical to libjzdl 5.4.0.
 - T31 only (`OJZDL=1` is refused elsewhere): MXU2 vector kernels (`-DOJZDL_MXU2`).
   The plain C path still exists for host tests; on a camera it is ~30x slower than libjzdl.
+- Known limitation: 8-bit models (type 65, int32 requant) run the requant in C,
+  about 2x slower than libjzdl on a T31 (1347 vs 682 ms end to end). 4-bit models,
+  which the defaults use, run faster than libjzdl (stock yolov5 160 vs 177 ms).
 - `ojzdl_resize` reproduces `jzdl::resize` exactly for 640x360 -> 416x320 / 320x416.
 
 Host test in this repo: `make -C tests test` runs `tests/test_ojzdl.c`, which checks
