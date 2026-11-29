@@ -8,16 +8,29 @@ CFLAGS = -Wall -Wextra -std=c11 -D_GNU_SOURCE -g -fsanitize=$(SAN) -I../include 
 CFLAGS += -DPLATFORM_T31 -I$(SDK_INCLUDE) -I$(SDK_INCLUDE)/imp
 LDFLAGS = -fsanitize=$(SAN) -lm
 
-TEST_SRCS = main.c log_capture.c test_tune.c test_yolo.c test_direct.c test_mode.c test_gain.c
-LIB_SRCS = ../src/hal_tune.c ../src/hal_ivs_yolo.c ../src/hal_direct.c ../src/hal_mode.c ../src/hal_gain.c
+TEST_SRCS = main.c log_capture.c test_tune.c test_yolo.c test_direct.c test_mode.c test_gain.c test_rc.c
+LIB_SRCS = ../src/hal_tune.c ../src/hal_ivs_yolo.c ../src/hal_direct.c ../src/hal_mode.c ../src/hal_gain.c ../src/hal_rc.c
 
-tests: $(TEST_SRCS) $(LIB_SRCS) ../src/hal_tune.h ../src/hal_ivs_yolo.h ../src/hal_direct.h ../src/hal_mode.h ../src/hal_gain.h ../src/hal_log.h log_capture.h yolo_vectors.h greatest.h
+tests: $(TEST_SRCS) $(LIB_SRCS) ../src/hal_tune.h ../src/hal_ivs_yolo.h ../src/hal_direct.h ../src/hal_mode.h ../src/hal_gain.h ../src/hal_rc.h ../src/hal_log.h log_capture.h yolo_vectors.h greatest.h
 	$(CC) $(CFLAGS) -o $@ $(TEST_SRCS) $(LIB_SRCS) $(LDFLAGS)
 
-test: tests
+# hal_rc.c differs per SDK family: also build its tests against the hybrid
+# (T32), old with H.265 (T23) and old H.264-only (T20) headers
+RC_FAMILIES = T32:2.2.0/en T23:1.3.0/en T20:3.12.0/zh
+RC_BINS = $(foreach f,$(RC_FAMILIES),tests_rc_$(firstword $(subst :, ,$(f))))
+RC_BASE = -Wall -Wextra -std=c11 -D_GNU_SOURCE -g -fsanitize=$(SAN) -I../include -I../src -I.
+
+tests_rc_%: test_rc.c rc_main.c ../src/hal_rc.c ../src/hal_rc.h ../src/hal_log.h greatest.h
+	$(CC) $(RC_BASE) -DPLATFORM_$* \
+		-I$(INGENIC_HEADERS)/$*/$(word 2,$(subst :, ,$(filter $*:%,$(RC_FAMILIES)))) \
+		-I$(INGENIC_HEADERS)/$*/$(word 2,$(subst :, ,$(filter $*:%,$(RC_FAMILIES))))/imp \
+		-o $@ test_rc.c rc_main.c ../src/hal_rc.c $(LDFLAGS)
+
+test: tests $(RC_BINS)
 	./tests
+	for t in $(RC_BINS); do ./$$t || exit 1; done
 
 clean:
-	rm -f tests
+	rm -f tests tests_rc_*
 
 .PHONY: test clean

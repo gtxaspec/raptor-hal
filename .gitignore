@@ -2,3 +2,4 @@
 *.a
 *.d
 tests/tests
+tests/tests_rc_*

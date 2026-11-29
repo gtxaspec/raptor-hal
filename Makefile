@@ -117,6 +117,7 @@ VIDEO_SRCS := src/hal_encoder.c \
               src/hal_direct.c \
               src/hal_mode.c \
               src/hal_gain.c \
+              src/hal_rc.c \
               src/hal_osd.c \
               src/hal_gpio.c \
               src/hal_ivs.c \

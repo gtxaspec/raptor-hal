@@ -297,6 +297,11 @@ struct rss_hal_ctx {
      * configured instead. */
     rss_codec_t chn_codec[RSS_MAX_ENC_CHANNELS];
 
+    /* Per-channel creation inputs a runtime rate-control switch hands back
+     * to IMP_Encoder_SetDefaultParam (hal_enc_set_rc_mode) */
+    int chn_profile[RSS_MAX_ENC_CHANNELS];
+    uint32_t chn_buf_size[RSS_MAX_ENC_CHANNELS];
+
     /* Per-channel configured frame rate, and the last JPEG frame
      * delivered by get_frame. Old-SDK rate control is H.264/H.265
      * only (the JPEG dispatch path never consults outFrmRate), so

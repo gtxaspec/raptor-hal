@@ -17,6 +17,7 @@
 #include <errno.h>
 
 #include "hal_internal.h"
+#include "hal_rc.h"
 
 /* ── Constants ─────────────────────────────────────────────────────── */
 
@@ -745,6 +746,8 @@ int hal_enc_create_channel(void *ctx, int chn, const rss_video_config_t *cfg)
 
     if (c && chn >= 0 && chn < RSS_MAX_ENC_CHANNELS) {
         c->chn_codec[chn] = cfg->codec;
+        c->chn_profile[chn] = cfg->profile;
+        c->chn_buf_size[chn] = cfg->buf_size;
         c->chn_fps_num[chn] = cfg->fps_num;
         c->chn_fps_den[chn] = (cfg->fps_den > 0) ? cfg->fps_den : 1;
         c->chn_jpeg_last_us[chn] = 0;
@@ -1099,148 +1102,69 @@ int hal_enc_request_idr(void *ctx, int chn)
 /*
  * hal_enc_set_rc_mode -- switch rate control mode at runtime.
  *
- * All platforms: IMP_Encoder_SetChnAttrRcMode(chn, &rcMode)
- * Takes effect at next IDR frame.
+ * All platforms: IMP_Encoder_SetChnAttrRcMode(chn, &rcMode), built by
+ * hal_rc_switch_attrs. Takes effect at next IDR frame. A rejected switch
+ * is not harmless: on T31 the channel stops delivering until a reboot.
  */
 int hal_enc_set_rc_mode(void *ctx, int chn, rss_rc_mode_t mode, uint32_t bitrate)
 {
-    (void)ctx;
+    rss_hal_ctx_t *c = ctx;
+
+    if (!c || chn < 0 || chn >= RSS_MAX_ENC_CHANNELS)
+        return -EINVAL;
 
     IMPEncoderRcMode vendor_mode = hal_translate_rc_mode(mode);
     uint32_t bitrate_kbps = bitrate / 1000;
     if (bitrate_kbps == 0)
         bitrate_kbps = 2000; /* fallback */
+    bool h265 = c->chn_codec[chn] == RSS_CODEC_H265;
 
-    /* Read current RC attrs to preserve QP bounds, deltas, step sizes.
-     * Only change the mode and bitrate fields. */
-    IMPEncoderAttrRcMode rcAttr;
-    int ret = IMP_Encoder_GetChnAttrRcMode(chn, &rcAttr);
+    IMPEncoderAttrRcMode cur, rcAttr;
+    int ret = IMP_Encoder_GetChnAttrRcMode(chn, &cur);
     if (ret != 0) {
         HAL_LOG_ERR("GetChnAttrRcMode(%d) failed: %d", chn, ret);
         return ret;
     }
-    rcAttr.rcMode = vendor_mode;
 
-#if defined(HAL_NEW_SDK) && !defined(HAL_HYBRID_SDK)
-    /* New SDK (T31/T40/T41): patch bitrate in the target mode struct */
-    switch (vendor_mode) {
-    case IMP_ENC_RC_MODE_FIXQP:
-        if (rcAttr.attrFixQp.iInitialQP < 1)
-            rcAttr.attrFixQp.iInitialQP = 35;
-        break;
-    case IMP_ENC_RC_MODE_CBR:
-        rcAttr.attrCbr.uTargetBitRate = bitrate_kbps;
-        rcAttr.attrCbr.uMaxPictureSize = bitrate_kbps;
-        if (rcAttr.attrCbr.iMaxQP == 0)
-            rcAttr.attrCbr.iMaxQP = 51;
-        if (rcAttr.attrCbr.iMinQP == 0)
-            rcAttr.attrCbr.iMinQP = 34;
-        break;
-    case IMP_ENC_RC_MODE_VBR:
-        rcAttr.attrVbr.uTargetBitRate = bitrate_kbps;
-        rcAttr.attrVbr.uMaxBitRate = bitrate_kbps * 4 / 3;
-        rcAttr.attrVbr.uMaxPictureSize = bitrate_kbps;
-        if (rcAttr.attrVbr.iMaxQP == 0)
-            rcAttr.attrVbr.iMaxQP = 45;
-        if (rcAttr.attrVbr.iMinQP == 0)
-            rcAttr.attrVbr.iMinQP = 20;
-        break;
-    case IMP_ENC_RC_MODE_CAPPED_VBR:
-        rcAttr.attrCappedVbr.uTargetBitRate = bitrate_kbps;
-        rcAttr.attrCappedVbr.uMaxBitRate = bitrate_kbps * 4 / 3;
-        rcAttr.attrCappedVbr.uMaxPictureSize = bitrate_kbps;
-        if (rcAttr.attrCappedVbr.iMaxQP == 0)
-            rcAttr.attrCappedVbr.iMaxQP = 45;
-        if (rcAttr.attrCappedVbr.iMinQP == 0)
-            rcAttr.attrCappedVbr.iMinQP = 20;
-        break;
-    case IMP_ENC_RC_MODE_CAPPED_QUALITY:
-        rcAttr.attrCappedQuality.uTargetBitRate = bitrate_kbps;
-        rcAttr.attrCappedQuality.uMaxBitRate = bitrate_kbps * 4 / 3;
-        rcAttr.attrCappedQuality.uMaxPictureSize = bitrate_kbps;
-        if (rcAttr.attrCappedQuality.iMaxQP == 0)
-            rcAttr.attrCappedQuality.iMaxQP = 45;
-        if (rcAttr.attrCappedQuality.iMinQP == 0)
-            rcAttr.attrCappedQuality.iMinQP = 20;
-        break;
-    default:
-        break;
-    }
-#elif defined(HAL_HYBRID_SDK)
-    /* T32 hybrid: H264-prefixed structs but different member names */
-    switch (vendor_mode) {
-    case ENC_RC_MODE_FIXQP:
-        if (rcAttr.attrH264FixQp.IQp == 0)
-            rcAttr.attrH264FixQp.IQp = 35;
-        break;
-    case ENC_RC_MODE_CBR:
-        rcAttr.attrH264Cbr.outBitRate = bitrate_kbps;
-        if (rcAttr.attrH264Cbr.maxQp == 0)
-            rcAttr.attrH264Cbr.maxQp = 45;
-        if (rcAttr.attrH264Cbr.minQp == 0)
-            rcAttr.attrH264Cbr.minQp = 15;
-        break;
-    case ENC_RC_MODE_VBR:
-        rcAttr.attrH264Vbr.maxBitRate = bitrate_kbps;
-        if (rcAttr.attrH264Vbr.maxQp == 0)
-            rcAttr.attrH264Vbr.maxQp = 45;
-        if (rcAttr.attrH264Vbr.minQp == 0)
-            rcAttr.attrH264Vbr.minQp = 15;
-        break;
-    case ENC_RC_MODE_SMART:
-        rcAttr.attrH264Smart.maxBitRate = bitrate_kbps;
-        if (rcAttr.attrH264Smart.maxQp == 0)
-            rcAttr.attrH264Smart.maxQp = 45;
-        if (rcAttr.attrH264Smart.minQp == 0)
-            rcAttr.attrH264Smart.minQp = 15;
-        break;
-    default:
-        break;
-    }
+#if defined(HAL_NEW_SDK)
+    /* The target mode's struct starts from the SDK's own defaults, built
+     * with the inputs the channel was created with */
+    {
+        IMPEncoderCHNAttr now, def;
+        int init_qp = (vendor_mode == IMP_ENC_RC_MODE_FIXQP) ? 35 : -1;
+
+        ret = IMP_Encoder_GetChnAttr(chn, &now);
+        if (ret != 0) {
+            HAL_LOG_ERR("GetChnAttr(%d) failed: %d", chn, ret);
+            return ret;
+        }
+        memset(&def, 0, sizeof(def));
+#if defined(HAL_HYBRID_SDK)
+        ret = IMP_Encoder_SetDefaultParam(
+            &def, hal_translate_profile(c->chn_codec[chn], c->chn_profile[chn]), vendor_mode,
+            now.encAttr.picWidth, now.encAttr.picHeight, now.rcAttr.outFrmRate.frmRateNum,
+            now.rcAttr.outFrmRate.frmRateDen, now.rcAttr.maxGop, c->chn_buf_size[chn], init_qp,
+            bitrate_kbps);
 #else
-    /* Old SDK (T10/T20/T21/T23/T30): H264-prefixed structs with QP step fields */
-    switch (vendor_mode) {
-    case ENC_RC_MODE_FIXQP:
-        if (rcAttr.attrH264FixQp.qp == 0)
-            rcAttr.attrH264FixQp.qp = 35;
-        break;
-    case ENC_RC_MODE_CBR:
-        rcAttr.attrH264Cbr.outBitRate = bitrate_kbps;
-        if (rcAttr.attrH264Cbr.maxQp == 0)
-            rcAttr.attrH264Cbr.maxQp = 45;
-        if (rcAttr.attrH264Cbr.minQp == 0)
-            rcAttr.attrH264Cbr.minQp = 15;
-        if (rcAttr.attrH264Cbr.frmQPStep == 0)
-            rcAttr.attrH264Cbr.frmQPStep = 3;
-        if (rcAttr.attrH264Cbr.gopQPStep == 0)
-            rcAttr.attrH264Cbr.gopQPStep = 15;
-        break;
-    case ENC_RC_MODE_VBR:
-        rcAttr.attrH264Vbr.maxBitRate = bitrate_kbps;
-        if (rcAttr.attrH264Vbr.maxQp == 0)
-            rcAttr.attrH264Vbr.maxQp = 45;
-        if (rcAttr.attrH264Vbr.minQp == 0)
-            rcAttr.attrH264Vbr.minQp = 15;
-        if (rcAttr.attrH264Vbr.frmQPStep == 0)
-            rcAttr.attrH264Vbr.frmQPStep = 3;
-        if (rcAttr.attrH264Vbr.gopQPStep == 0)
-            rcAttr.attrH264Vbr.gopQPStep = 15;
-        break;
-    case ENC_RC_MODE_SMART:
-        rcAttr.attrH264Smart.maxBitRate = bitrate_kbps;
-        if (rcAttr.attrH264Smart.maxQp == 0)
-            rcAttr.attrH264Smart.maxQp = 45;
-        if (rcAttr.attrH264Smart.minQp == 0)
-            rcAttr.attrH264Smart.minQp = 15;
-        if (rcAttr.attrH264Smart.frmQPStep == 0)
-            rcAttr.attrH264Smart.frmQPStep = 3;
-        if (rcAttr.attrH264Smart.gopQPStep == 0)
-            rcAttr.attrH264Smart.gopQPStep = 15;
-        break;
-    default:
-        break;
+        ret = IMP_Encoder_SetDefaultParam(
+            &def, hal_translate_profile(c->chn_codec[chn], c->chn_profile[chn]), vendor_mode,
+            now.encAttr.uWidth, now.encAttr.uHeight, now.rcAttr.outFrmRate.frmRateNum,
+            now.rcAttr.outFrmRate.frmRateDen, now.gopAttr.uGopLength,
+            (int)now.gopAttr.uMaxSameSenceCnt, init_qp,
+            (vendor_mode == IMP_ENC_RC_MODE_FIXQP) ? 0 : bitrate_kbps);
+#endif
+        if (ret != 0) {
+            HAL_LOG_ERR("SetDefaultParam(%d, mode=%d) failed: %d", chn, (int)vendor_mode, ret);
+            return ret;
+        }
+        rcAttr = def.rcAttr.attrRcMode;
     }
 #endif
+
+    if (hal_rc_switch_attrs(&rcAttr, &cur, vendor_mode, h265, bitrate_kbps) != 0) {
+        HAL_LOG_ERR("rc mode %d has no attributes on this SDK (chn %d)", (int)vendor_mode, chn);
+        return -EINVAL;
+    }
 
     ret = IMP_Encoder_SetChnAttrRcMode(chn, &rcAttr);
     if (ret != 0) {

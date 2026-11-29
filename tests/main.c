@@ -5,6 +5,7 @@ extern SUITE(yolo_suite);
 extern SUITE(direct_suite);
 extern SUITE(mode_suite);
 extern SUITE(gain_suite);
+extern SUITE(rc_suite);
 
 GREATEST_MAIN_DEFS();
 
@@ -16,5 +17,6 @@ int main(int argc, char **argv)
     RUN_SUITE(direct_suite);
     RUN_SUITE(mode_suite);
     RUN_SUITE(gain_suite);
+    RUN_SUITE(rc_suite);
     GREATEST_MAIN_END();
 }
