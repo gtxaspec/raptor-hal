@@ -638,28 +638,53 @@ static int cat_rec(const uint8_t *b, long n, long e, int nin, float a[4], int *z
 	return -1;
 }
 
-/* the Normalize factor: the type-30 record after conv record r's SiLU table:
- * int32 30, ..., [148] nb, then at 148 + 28 + nb: 1, 2, ..., [33] 32, [37] nb / 4 equal floats */
-static float type30(const uint8_t *b, long n, int r)
+/* a header name as the file stores it: int32 length, then the bytes XOR NAMEKEY */
+static void enc_name(uint8_t *p, const char *s, int L)
 {
-	long o = r >= 0 && r < nrec && rec[r].silu ? rec[r].after : -1, nb;
+	p[0] = (uint8_t)L, p[1] = (uint8_t)(L >> 8), p[2] = p[3] = 0;
+	for (int i = 0; i < L; i++)
+		p[4 + i] = (uint8_t)s[i] ^ NAMEKEY[i % 9];
+}
+
+/* the factor of the Normalize op whose output is name: its type-30 record in the parameter area,
+ * found by the names it carries: int32 30, "Normalize", the output name twice, then int32 1,
+ * int32 2, a byte, nb, 24 bytes, nb bytes (zero in the ReLU kind), then 1, 2, ..., [33] 32,
+ * [37] nb / 4 equal floats. The offsets follow the name length (148 to nb for a 57-byte name) */
+static float type30(const uint8_t *b, long n, const char *name)
+{
+	int L = (int)strlen(name);
+	long plen = 4 + 13 + 2 * (4 + L), o = -1, nb;
+	uint8_t *pat = xmalloc((size_t)plen);
 	float a, v;
 
-	if (o < 0 || o + 152 > n || rd32(b + o) != 30)
-		DIE("no type-30 record after conv record %d", r);
-	nb = rd32(b + o + 148);
-	o += 148 + 28 + nb;
+	pat[0] = 30, pat[1] = pat[2] = pat[3] = 0;
+	enc_name(pat + 4, "Normalize", 9);
+	enc_name(pat + 17, name, L);
+	enc_name(pat + 21 + L, name, L);
+	for (long q = 0; q + plen <= n; q++)
+		if (b[q] == 30 && !memcmp(b + q, pat, (size_t)plen)) {
+			o = q;
+			break;
+		}
+	free(pat);
+	if (o < 0)
+		DIE("Normalize %s: no type-30 record", name);
+	o += plen;
+	if (o + 13 > n || rd32(b + o) != 1 || rd32(b + o + 4) != 2)
+		DIE("Normalize %s: type-30 record: unexpected layout", name);
+	nb = rd32(b + o + 9);
+	o += 9 + 28 + nb;
 	if (nb <= 0 || nb > 4096 || o + 37 + nb > n || rd32(b + o) != 1 || rd32(b + o + 4) != 2 ||
 	    rd32(b + o + 33) != 32)
-		DIE("type-30 record after conv record %d: unexpected layout", r);
+		DIE("Normalize %s: type-30 record: unexpected layout", name);
 	memcpy(&a, b + o + 37, 4);
 	for (long i = 1; i < nb / 4; i++) {
 		memcpy(&v, b + o + 37 + 4 * i, 4);
 		if (v != a)
-			DIE("type-30 record after conv record %d: per-channel factors differ", r);
+			DIE("Normalize %s: per-channel factors differ", name);
 	}
 	if (!(a > 1e-3f && a < 1e3f))
-		DIE("type-30 record after conv record %d: factor %g", r, (double)a);
+		DIE("Normalize %s: factor %g", name, (double)a);
 	return a;
 }
 
@@ -847,11 +872,11 @@ static void load_graph_bin(const char *path)
 			i = kix + 1;
 			continue;
 		} else if (!strcmp(ty, "Normalize")) {
-			/* a concat input's rescale ("ptq_model_concat_fuse_..."): its factor is in the type-30
-			 * record after the conv record before it */
+			/* a concat input's rescale ("ptq_model_concat_fuse_..."), its factor in its type-30
+			 * record. Codes centre on 128 in the SiLU kind, on 0 in the ReLU kind (as in G_CAT) */
 			if (nin != 1)
 				DIE("Normalize %s: %d inputs", S[i + 1].s, nin);
-			g.op = G_NORM, g.zp = 128, g.ca[0] = type30(b, n, kconv - 1);
+			g.op = G_NORM, g.zp = silu_model ? 128 : 0, g.ca[0] = type30(b, n, S[i + 1].s);
 			chn[out] = chn[ins[0]];
 			chunks_copy(out, ins[0]);
 		} else if (!strcmp(ty, "Convolution")) {
@@ -2113,9 +2138,15 @@ static void run_op(int i)
 
 				if (!(tabs[i] = malloc(256)))
 					DIE("out of memory");
-				for (int v = 0; v < 256; v++)
+				for (int v = 0; v < 256; v++) {
+					float y = rintf((float)v * g->ca[0]);
+
 					id[v] = (uint8_t)v;
-				nna_rescale(id, 256, g->ca[0], tabs[i]);
+					if (g->zp != 128)	/* the ReLU kind: codes from 0 */
+						tabs[i][v] = (uint8_t)(y < 0 ? 0 : y > 255 ? 255 : y);
+				}
+				if (g->zp == 128)
+					nna_rescale(id, 256, g->ca[0], tabs[i]);
 			}
 			o->h = x->h, o->w = x->w, o->c = x->c;
 			need_u8(o, (size_t)(npx * x->c));
