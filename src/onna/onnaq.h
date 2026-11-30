@@ -7,9 +7,9 @@
  * global jmp_buf pointer, which is set only for the duration of the call; so no two calls may run
  * at once (not thread safe). A second onnaq_open replaces the first model (it calls onnaq_close).
  *
- * On the NNA every onnaq_run must come from a thread pinned to CPU0 (the NN instructions are
- * reserved instructions on CPU1). onnaq_open(..., 1) also pins the ISP firmware thread to CPU0,
- * which avoids the T41 dual-core deadlock (docs/nna-runtime.md, "Stability").
+ * On the NNA the NN instructions are reserved instructions on CPU1, so onnaq_run pins its calling
+ * thread to CPU0 (for good) before any NN work. onnaq_open(..., 1) also pins the ISP firmware
+ * thread to CPU0, which avoids the T41 dual-core deadlock (docs/nna-runtime.md, "Stability").
  *
  * Copyright (C) 2026 Thingino Project
  * SPDX-License-Identifier: MIT

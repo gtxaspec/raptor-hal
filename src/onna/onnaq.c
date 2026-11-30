@@ -2391,6 +2391,10 @@ int onnaq_run(const uint8_t *rgb)
 		die_jb = NULL;
 		return -1;
 	}
+#ifdef ONNA_MXU3
+	if (use_nna && nna_pin_self_cpu0())	/* NN instructions are SIGILL off CPU0 */
+		DIE("cannot pin the calling thread to CPU0");
+#endif
 	if (in_c == 4) {	/* the caller's RGB as the model's RGBA, alpha 0 (as venus's input) */
 		long npx = (long)in_h * in_w;
 
