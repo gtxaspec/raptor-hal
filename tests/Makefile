@@ -1,10 +1,11 @@
 CC ?= gcc
-SAN ?= address
+SAN ?= address,undefined,float-cast-overflow
 # hal_ivs_yolo.c includes hal_internal.h, which wants one PLATFORM_* and the
 # SDK headers (the ingenic-headers submodule); the decode is the same on all
 INGENIC_HEADERS ?= ../ingenic-headers
 SDK_INCLUDE = $(INGENIC_HEADERS)/T31/1.1.6/en
 CFLAGS = -Wall -Wextra -std=c11 -D_GNU_SOURCE -g -fsanitize=$(SAN) -I../include -I../src -I.
+CFLAGS += -fno-sanitize-recover=all
 CFLAGS += -DPLATFORM_T31 -I$(SDK_INCLUDE) -I$(SDK_INCLUDE)/imp
 LDFLAGS = -fsanitize=$(SAN) -lm
 
