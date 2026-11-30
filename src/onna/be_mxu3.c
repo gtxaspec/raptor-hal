@@ -117,3 +117,19 @@ int nna_pin_isp_cpu0(void)
 		perror("onna: pinning isp_fw_process to CPU0");
 	return (int)pid;
 }
+
+/* The NN instructions are reserved instructions on CPU1: a thread that issues them anywhere but
+ * CPU0 dies of SIGILL, at random (wherever the scheduler put it), most often on its first run.
+ * onnaq_run calls this before any NN work, so a library caller does not have to pin itself; a
+ * caller already pinned to CPU0 alone (raptor-hal's detect thread, the onnaq runner) costs one
+ * sched_getaffinity. The pin stays (the thread keeps calling onnaq_run). */
+int nna_pin_self_cpu0(void)
+{
+	cpu_set_t cs;
+
+	if (!sched_getaffinity(0, sizeof(cs), &cs) && CPU_ISSET(0, &cs) && !CPU_ISSET(1, &cs))
+		return 0;
+	CPU_ZERO(&cs);
+	CPU_SET(0, &cs);
+	return sched_setaffinity(0, sizeof(cs), &cs);
+}
