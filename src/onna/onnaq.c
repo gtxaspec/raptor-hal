@@ -1531,6 +1531,14 @@ static double now_ms(void)
 static struct nna_be be;
 static int use_nna, check;
 static uint8_t *tabs[MAXNODE];		/* per node: pc / deconv tables, built once */
+/* a concat node's tables, built on its first run. Per input k: ident (a memcpy), comp (one 256-byte
+ * table, or [c][256] for a zero-insert deconv's phase 0), cst (that deconv's constant phases 1..3),
+ * full ([phase][c][256], a deconv in general), up (a nearest x2 deconv, the same table for all four
+ * phases: upn set; up1 = one 256-byte table for every channel; up NULL = the identity) */
+struct catf {
+	int ident[4], upn[4], up1[4];
+	uint8_t *comp[4], *cst[4][3], *full[4], *up[4];
+};
 static void *cfuse[MAXNODE];		/* per concat node: its tables (struct catf) */
 static int8_t *wtrim[MAXREC];
 static uint8_t *padbuf[MAXREC];
@@ -2112,8 +2120,10 @@ static void run_op(int i)
 			 * input from a folded deconv is built here, straight into its slice: output phase
 			 * (y & 1, x & 1) of pixel (y / 2, x / 2) through the deconv's per-channel table for that
 			 * phase's tap and the concat's, as one table per phase (full). A zero-insert deconv:
-			 * only phase 0 reads the input (comp), the other three are a constant per channel (cst) */
-			struct catf { int ident[4]; uint8_t *comp[4], *cst[4][3], *full[4]; } *cf = cfuse[i];
+			 * only phase 0 reads the input (comp), the other three are a constant per channel (cst).
+			 * A nearest x2 deconv (every tap the same, as the thingino-ai exports' upsample, taps
+			 * 1.0): one lookup per input pixel, then copies (up) */
+			struct catf *cf = cfuse[i];
 			int ctot = 0, off = 0, h = -1, w = -1;
 
 			for (int k = 0; k < g->nin; k++) {
@@ -2173,8 +2183,28 @@ static void run_op(int i)
 									cf->cst[k][ph - 1][c] = ft[ph * 256L * C + c * 256];
 							}
 							free(ft);
-						} else
-							cf->full[k] = ft;
+						} else {
+							int same = 1, one = 1, id = 1;
+
+							for (int ph = 1; ph < 4 && same; ph++)
+								same = !memcmp(ft + ph * 256L * C, ft, 256L * (size_t)C);
+							if (!same) {
+								cf->full[k] = ft;
+								continue;
+							}
+							for (int c = 1; c < C && one; c++)
+								one = !memcmp(ft + c * 256L, ft, 256);
+							for (int v = 0; v < 256 && one && id; v++)
+								id = ft[v] == v;
+							cf->upn[k] = 1, cf->up1[k] = one;
+							if (!(one && id)) {
+								size_t n = one ? 256 : 256L * (size_t)C;
+
+								cf->up[k] = xmalloc(n);
+								memcpy(cf->up[k], ft, n);
+							}
+							free(ft);
+						}
 					} else if (!cf->ident[k]) {
 						cf->comp[k] = xmalloc(256);
 						memcpy(cf->comp[k], tb, 256);
@@ -2189,6 +2219,30 @@ static void run_op(int i)
 					const struct tensor *a = &T[G[g->dec[k] - 1].in[0]];
 					int C = a->c;
 
+					if (cf->upn[k]) {	/* nearest x2: pixel (2sy, 2sx) once, three copies */
+						const uint8_t *up = cf->up[k];
+
+						for (int sy = 0; sy < a->h; sy++)
+							for (int sx = 0; sx < a->w; sx++) {
+								const uint8_t *sp = a->u8 + ((long)sy * a->w + sx) * C;
+								uint8_t *d0 = o->u8 + ((long)(2 * sy) * w + 2 * sx) * ctot + off;
+								uint8_t *d1 = d0 + (long)w * ctot;
+
+								if (!up)
+									memcpy(d0, sp, (size_t)C);
+								else if (cf->up1[k])
+									for (int c = 0; c < C; c++)
+										d0[c] = up[sp[c]];
+								else
+									for (int c = 0; c < C; c++)
+										d0[c] = up[c * 256 + sp[c]];
+								memcpy(d0 + ctot, d0, (size_t)C);
+								memcpy(d1, d0, (size_t)C);
+								memcpy(d1 + ctot, d0, (size_t)C);
+							}
+						off += C;
+						continue;
+					}
 					if (cf->full[k]) {	/* nearest x2: each input pixel -> its 2 x 2 output pixels */
 						for (int sy = 0; sy < a->h; sy++)
 							for (int sx = 0; sx < a->w; sx++) {
@@ -2275,8 +2329,6 @@ static void run_op(int i)
 
 /* ---- library API (onnaq.h) */
 
-struct catf { int ident[4]; uint8_t *comp[4], *cst[4][3], *full[4]; };
-
 const char *onnaq_error(void)
 {
 	return die_msg;
@@ -2293,6 +2345,7 @@ void onnaq_close(void)
 			for (int k = 0; k < 4; k++) {
 				free(cf->comp[k]);
 				free(cf->full[k]);
+				free(cf->up[k]);
 				for (int ph = 0; ph < 3; ph++)
 					free(cf->cst[k][ph]);
 			}
