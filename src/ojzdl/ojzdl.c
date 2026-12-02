@@ -1102,10 +1102,7 @@ static void conv_pw(const ojzdl_net *n, const layer_t *l, const blob_t *x, int8_
 		int32_t *acc = (int32_t *)(void *)n->scratch;
 		for (; px < npx; px += PW8_CHUNK) {
 			size_t k, m = npx - px < PW8_CHUNK ? npx - px : PW8_CHUNK;
-			if (ci <= 256 && co <= 256)
-				ojzdl_head4_mxu2(x->i8 + px * ci, m, ci, l->w, co, acc);
-			else
-				ojzdl_head_mxu2(x->i8 + px * ci, m, ci, l->w, co, acc);
+			ojzdl_head4x4_mxu2(x->i8 + px * ci, m, ci, l->w, co, acc);
 			for (k = 0; k < m; k++) {
 				int f;
 				for (f = 0; f < l->nfix; f++)
@@ -1164,14 +1161,21 @@ static void head(const ojzdl_net *n, const layer_t *l, const blob_t *x, blob_t *
 #if OJZDL_HAVE_MXU2
 	if (n->simd && l->simd) {
 		int32_t *acc = (int32_t *)(void *)n->scratch; /* [plan_memory] */
-		if (ci <= 256 && co <= 256)
-			ojzdl_head4_mxu2(x->i8, npx, ci, l->w, co, acc);
-		else
-			ojzdl_head_mxu2(x->i8, npx, ci, l->w, co, acc);
+		ojzdl_head4x4_mxu2(x->i8, npx, ci, l->w, co, acc);
 		for (px = 0; px < npx; px++) {
 			const int32_t *a = acc + px * co;
 			float *d = y->f32 + px * co;
-			for (o = 0; o < co; o++)
+			/* four independent conversions per step: the in-order core overlaps them
+			 * (the same operations per output, so the same floats) */
+			for (o = 0; o + 4 <= co; o += 4) {
+				float f0 = (float)(a[o] + l->q[o]), f1 = (float)(a[o + 1] + l->q[o + 1]);
+				float f2 = (float)(a[o + 2] + l->q[o + 2]), f3 = (float)(a[o + 3] + l->q[o + 3]);
+				d[o] = f0 * l->scale[o];
+				d[o + 1] = f1 * l->scale[o + 1];
+				d[o + 2] = f2 * l->scale[o + 2];
+				d[o + 3] = f3 * l->scale[o + 3];
+			}
+			for (; o < co; o++)
 				d[o] = (float)(a[o] + l->q[o]) * l->scale[o];
 		}
 		return;

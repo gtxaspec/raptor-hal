@@ -476,6 +476,96 @@ void ojzdl_head4_mxu2(const int8_t *x, size_t npx, int ci, const int8_t *w, int 
 	}
 }
 
+/* ---------------------------------------------------------------- head, 4 pixels x 4 outputs
+ * Same sums as ojzdl_head4_mxu2 (exact int32, every DOTPS.h pair sum within int16), but
+ * each 16-channel chunk's 4 input and 4 weight loads feed 16 dot products: v0..v3 the
+ * chunk of pixels p0..p3, v4..v7 of outputs o0..o3, v8..v11 DOTPS.h results, v12 + 4p + o
+ * the int32 lane sums of (p, o), v31 ones. Lanes are summed in registers afterwards
+ * (SHUFV + ADD.w) and stored as 4 outputs of one pixel at a time. */
+#define HB_DOT(p)                                                                       \
+	DOTPS(8, p, 4, DF_H) DOTPS(9, p, 5, DF_H) DOTPS(10, p, 6, DF_H) DOTPS(11, p, 7, DF_H) \
+	DADDS(12 + 4 * (p), 8, 31, DF_W) DADDS(13 + 4 * (p), 9, 31, DF_W)                 \
+	DADDS(14 + 4 * (p), 10, 31, DF_W) DADDS(15 + 4 * (p), 11, 31, DF_W)
+#define HB_CHUNK(k)                                                                     \
+	LU1Q(0, (k) * 16, GP0) LU1Q(1, (k) * 16, GP1) LU1Q(2, (k) * 16, GP2) LU1Q(3, (k) * 16, GP3) \
+	LU1Q(4, (k) * 16, GP4) LU1Q(5, (k) * 16, GP5) LU1Q(6, (k) * 16, GP6) LU1Q(7, (k) * 16, GP7) \
+	HB_DOT(0) HB_DOT(1) HB_DOT(2) HB_DOT(3)
+#define HB_IN "r"(x0), "r"(x1), "r"(x2), "r"(x3), "r"(w0), "r"(w1), "r"(w2), "r"(w3)
+
+/* SHUFV controls for the lane sums: cat[2i] = t[i], cat[2i + 1] = s[i], so word k of t
+ * is cat bytes 8k + 2j and word k of s is 8k + 2j + 1 (j = 0..3).
+ * E/F of (t = A, s = B): [A0 B0 A2 B2] / [A1 B1 A3 B3]; G/H of (t = T1, s = T2):
+ * [T1_0 T1_1 T2_0 T2_1] / [T1_2 T1_3 T2_2 T2_3] */
+static const uint8_t hsum_ctl[4][16] __attribute__((aligned(16))) = {
+	{ 0, 2, 4, 6, 1, 3, 5, 7, 16, 18, 20, 22, 17, 19, 21, 23 },
+	{ 8, 10, 12, 14, 9, 11, 13, 15, 24, 26, 28, 30, 25, 27, 29, 31 },
+	{ 0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15 },
+	{ 16, 18, 20, 22, 24, 26, 28, 30, 17, 19, 21, 23, 25, 27, 29, 31 },
+};
+/* pixel p: [sum(p,o0) .. sum(p,o3)] into v10 (controls in v4..v7, scratch v8..v11) */
+#define HB_SUM(p)                                                                       \
+	SHUFV(8, 13 + 4 * (p), 12 + 4 * (p), 4) SHUFV(9, 13 + 4 * (p), 12 + 4 * (p), 5)   \
+	ADD(8, 8, 9, DF_W)                                                              \
+	SHUFV(9, 15 + 4 * (p), 14 + 4 * (p), 4) SHUFV(10, 15 + 4 * (p), 14 + 4 * (p), 5) \
+	ADD(9, 9, 10, DF_W)                                                             \
+	SHUFV(10, 9, 8, 6) SHUFV(11, 9, 8, 7) ADD(10, 10, 11, DF_W)
+
+void ojzdl_head4x4_mxu2(const int8_t *x, size_t npx, int ci, const int8_t *w, int co, int32_t *acc)
+{
+	size_t px, n4 = npx & ~(size_t)3;
+	int o, c, k, o4 = co & ~3, nc = ci / 16;
+	__asm__ volatile(LI(31, 1, DF_H) ::: "memory");
+	for (px = 0; px < n4; px += 4) {
+		const int8_t *xb = x + px * ci;
+		for (o = 0; o < o4; o += 4) {
+			register const int8_t *x0 __asm__("$8") = xb;
+			register const int8_t *x1 __asm__("$9") = xb + ci;
+			register const int8_t *x2 __asm__("$10") = xb + 2 * ci;
+			register const int8_t *x3 __asm__("$11") = xb + 3 * ci;
+			register const int8_t *w0 __asm__("$12") = w + (size_t)o * ci;
+			register const int8_t *w1 __asm__("$13") = w0 + ci;
+			register const int8_t *w2 __asm__("$14") = w1 + ci;
+			register const int8_t *w3 __asm__("$15") = w2 + ci;
+			__asm__ volatile(LI(12, 0, DF_W) LI(13, 0, DF_W) LI(14, 0, DF_W) LI(15, 0, DF_W)
+			                 LI(16, 0, DF_W) LI(17, 0, DF_W) LI(18, 0, DF_W) LI(19, 0, DF_W)
+			                 LI(20, 0, DF_W) LI(21, 0, DF_W) LI(22, 0, DF_W) LI(23, 0, DF_W)
+			                 LI(24, 0, DF_W) LI(25, 0, DF_W) LI(26, 0, DF_W) LI(27, 0, DF_W) ::: "memory");
+			for (k = 0; k + 4 <= nc; k += 4) {
+				__asm__ volatile(HB_CHUNK(0) HB_CHUNK(1) HB_CHUNK(2) HB_CHUNK(3) : : HB_IN : "memory");
+				x0 += 64, x1 += 64, x2 += 64, x3 += 64, w0 += 64, w1 += 64, w2 += 64, w3 += 64;
+			}
+			for (; k < nc; k++) {
+				__asm__ volatile(HB_CHUNK(0) : : HB_IN : "memory");
+				x0 += 16, x1 += 16, x2 += 16, x3 += 16, w0 += 16, w1 += 16, w2 += 16, w3 += 16;
+			}
+			{
+				register const void *ctl __asm__("$8") = hsum_ctl;
+				register int32_t *a0 __asm__("$9") = acc + px * co + o;
+				register int32_t *a1 __asm__("$10") = a0 + co;
+				register int32_t *a2 __asm__("$11") = a1 + co;
+				register int32_t *a3 __asm__("$12") = a2 + co;
+				__asm__ volatile(LU1Q(4, 0, GP0) LU1Q(5, 16, GP0) LU1Q(6, 32, GP0) LU1Q(7, 48, GP0)
+				                 HB_SUM(0) SU1Q(10, 0, GP1) HB_SUM(1) SU1Q(10, 0, GP2)
+				                 HB_SUM(2) SU1Q(10, 0, GP3) HB_SUM(3) SU1Q(10, 0, GP4)
+				                 : : "r"(ctl), "r"(a0), "r"(a1), "r"(a2), "r"(a3), "m"(hsum_ctl) : "memory");
+			}
+		}
+		for (; o < co; o++) /* outputs past the last group of 4 */
+			for (k = 0; k < 4; k++) {
+				int32_t s = 0;
+				for (c = 0; c < ci; c++)
+					s += (int32_t)xb[k * ci + c] * w[(size_t)o * ci + c];
+				acc[(px + k) * co + o] = s;
+			}
+	}
+	if (n4 < npx) {
+		if (ci <= 256)
+			ojzdl_head4_mxu2(x + n4 * ci, npx - n4, ci, w, co, acc + n4 * co);
+		else
+			ojzdl_head_mxu2(x + n4 * ci, npx - n4, ci, w, co, acc + n4 * co);
+	}
+}
+
 /* ---------------------------------------------------------------- eltwise (type 78)
  * [fmt: Layer types] u = round_half_even((ua + ub) / 2), ua = a + 2^(bits_in-1),
  * clamp to 2^bits_out - 1, stored u - 2^(bits_out-1). Byte lanes: needs bits_in <= 6
