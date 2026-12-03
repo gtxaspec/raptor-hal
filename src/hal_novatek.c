@@ -129,6 +129,8 @@ struct rss_hal_ctx {
     pthread_mutex_t lock;
 
     bool inited;
+    bool direct; /* capture feeds the processor directly, no raw frame in DRAM */
+    bool cap_bound;
     char sensor[32];
     HD_PATH_ID cap_ctrl;
     HD_PATH_ID cap_path;
@@ -356,11 +358,32 @@ static int nvt_init(void *vctx, const rss_multi_sensor_config_t *multi)
 
     if (hd_videocap_open(HD_VIDEOCAP_0_IN_0, HD_VIDEOCAP_0_OUT_0, &ctx->cap_path) != HD_OK)
         goto fail;
-    if (hd_videocap_bind(HD_VIDEOCAP_0_OUT_0, HD_VIDEOPROC_0_IN_0) != HD_OK)
-        goto fail;
+    /* Through DRAM the IPP takes about 22 4K frames a second at its 360 MHz
+     * clock; the stock recorder runs capture direct into it for 4K30. */
+    {
+        HD_VIDEOCAP_FUNC_CONFIG cfn = {.out_func = HD_VIDEOCAP_OUTFUNC_DIRECT};
+        HD_VIDEOPROC_FUNC_CONFIG pfn = {.in_func = HD_VIDEOPROC_INFUNC_DIRECT};
+        if (hd_videocap_set(ctx->cap_path, HD_VIDEOCAP_PARAM_FUNC_CONFIG, &cfn) == HD_OK) {
+            if (hd_videoproc_set(ctx->prc_ctrl, HD_VIDEOPROC_PARAM_FUNC_CONFIG, &pfn) == HD_OK) {
+                ctx->direct = true;
+            } else {
+                cfn.out_func = 0;
+                hd_videocap_set(ctx->cap_path, HD_VIDEOCAP_PARAM_FUNC_CONFIG, &cfn);
+            }
+        }
+        if (!ctx->direct)
+            LOG_WARN("direct capture not accepted: raw frames go through DRAM");
+    }
+    /* direct: the bind waits for the first processor path (cap_bind) */
+    if (!ctx->direct) {
+        if (hd_videocap_bind(HD_VIDEOCAP_0_OUT_0, HD_VIDEOPROC_0_IN_0) != HD_OK)
+            goto fail;
+        ctx->cap_bound = true;
+    }
 
     ctx->inited = true;
-    LOG_INFO("HDAL up: sensor nvt_sen_%s, %d MIPI lanes", ctx->sensor, pins.lanes);
+    LOG_INFO("HDAL up: sensor nvt_sen_%s, %d MIPI lanes%s", ctx->sensor, pins.lanes,
+             ctx->direct ? ", direct capture" : "");
     return RSS_OK;
 
 fail:
@@ -382,7 +405,9 @@ static int nvt_deinit(void *vctx)
         hd_videocap_stop(ctx->cap_path);
         ctx->running = 0;
     }
-    hd_videocap_unbind(HD_VIDEOCAP_0_OUT_0);
+    if (ctx->cap_bound)
+        hd_videocap_unbind(HD_VIDEOCAP_0_OUT_0);
+    ctx->cap_bound = false;
     hd_videocap_close(ctx->cap_path);
     hd_videoenc_uninit();
     hd_videoproc_uninit();
@@ -764,6 +789,13 @@ static int nvt_enc_create_channel(void *vctx, int chn, const rss_video_config_t 
     ret = RSS_ERR_IO;
     if (hd_videoproc_open(HD_VIDEOPROC_0_IN_0, HD_VIDEOPROC_OUT(0, chn), &c->prc) != HD_OK)
         goto out;
+    if (!ctx->cap_bound) {
+        if (hd_videocap_bind(HD_VIDEOCAP_0_OUT_0, HD_VIDEOPROC_0_IN_0) != HD_OK) {
+            LOG_ERR("capture bind to the processor failed");
+            goto close_prc;
+        }
+        ctx->cap_bound = true;
+    }
     pout.dim.w = cfg->width;
     pout.dim.h = cfg->height;
     pout.pxlfmt = HD_VIDEO_PXLFMT_YUV420;
@@ -861,8 +893,15 @@ static int nvt_enc_start(void *vctx, int chn)
         return RSS_OK;
 
     pthread_mutex_lock(&ctx->lock);
+    /* direct: capture may only start once a processor path runs */
+    if (ctx->direct && hd_videoproc_start(c->prc) != HD_OK) {
+        LOG_ERR("chn%d: processor start failed", chn);
+        goto out;
+    }
     if (!ctx->running && hd_videocap_start(ctx->cap_path) != HD_OK) {
         LOG_ERR("capture start failed");
+        if (ctx->direct)
+            hd_videoproc_stop(c->prc);
         goto out;
     }
     ctx->running++;
@@ -873,7 +912,8 @@ static int nvt_enc_start(void *vctx, int chn)
         ctx->tuned = true;
         img_apply_all(ctx);
     }
-    if (hd_videoproc_start(c->prc) != HD_OK || hd_videoenc_start(c->enc) != HD_OK) {
+    if ((!ctx->direct && hd_videoproc_start(c->prc) != HD_OK) ||
+        hd_videoenc_start(c->enc) != HD_OK) {
         LOG_ERR("chn%d: start failed", chn);
         goto undo;
     }
