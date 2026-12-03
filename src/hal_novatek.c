@@ -40,7 +40,9 @@
  * sensor mode the driver auto-selects fits. */
 #define NVT_MAX_W 3840
 #define NVT_MAX_H 2160
-#define NVT_RAW_FMT HD_VIDEO_PXLFMT_RAW12
+/* RAW12 at 4K30 outruns the IPP's raw DRAM path (23 fps); stock captures
+ * RAW10 too. */
+#define NVT_RAW_FMT HD_VIDEO_PXLFMT_RAW10
 
 #define NVT_PCM_MAX_SPF 1024
 
