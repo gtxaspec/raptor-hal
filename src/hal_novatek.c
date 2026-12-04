@@ -411,8 +411,11 @@ static int nvt_init(void *vctx, const rss_multi_sensor_config_t *multi)
                 hd_videocap_set(ctx->cap_path, HD_VIDEOCAP_PARAM_FUNC_CONFIG, &cfn);
             }
         }
-        if (!ctx->direct)
-            LOG_WARN("direct capture not accepted: HDR frames go through DRAM");
+        if (!ctx->direct) {
+            /* the pools were sized for direct (no raw blocks) */
+            LOG_ERR("direct capture not accepted: HDR cannot run, set [sensor] boot = 0");
+            goto fail;
+        }
     }
     /* direct: the bind waits for the first processor path (cap_bind) */
     if (!ctx->direct) {
@@ -929,6 +932,17 @@ out:
 
 static int nvt_enc_stop(void *vctx, int chn);
 
+/* Called with the lock held. Direct capture feeds the processor line by
+ * line, so the last path stops capture first, mirroring the start. */
+static void stop_prc_path(rss_hal_ctx_t *ctx, nvt_chn_t *c)
+{
+    if (ctx->direct && ctx->running == 1)
+        hd_videocap_stop(ctx->cap_path);
+    hd_videoproc_stop(c->prc);
+    if (--ctx->running == 0 && !ctx->direct)
+        hd_videocap_stop(ctx->cap_path);
+}
+
 static int nvt_enc_destroy_channel(void *vctx, int chn)
 {
     rss_hal_ctx_t *ctx = vctx;
@@ -998,9 +1012,7 @@ static int nvt_enc_start(void *vctx, int chn)
 
 undo:
     hd_videoenc_stop(c->enc);
-    hd_videoproc_stop(c->prc);
-    if (--ctx->running == 0)
-        hd_videocap_stop(ctx->cap_path);
+    stop_prc_path(ctx, c);
 out:
     pthread_mutex_unlock(&ctx->lock);
     return ret;
@@ -1019,12 +1031,10 @@ static int nvt_enc_stop(void *vctx, int chn)
         c->held = false;
     }
     hd_videoenc_stop(c->enc);
-    hd_videoproc_stop(c->prc);
+    stop_prc_path(ctx, c);
     hd_common_mem_munmap((void *)c->bs_va, c->bs_size);
     c->bs_va = 0;
     c->started = false;
-    if (--ctx->running == 0)
-        hd_videocap_stop(ctx->cap_path);
     pthread_mutex_unlock(&ctx->lock);
     return RSS_OK;
 }
@@ -2091,15 +2101,31 @@ static int nvt_isp_wdr_enable(void *ctx, int enable)
 static int nvt_isp_wdr_get_enable(void *vctx, int *enabled)
 {
     rss_hal_ctx_t *ctx = vctx;
-    *enabled = ctx->img[NVT_IMG_WDR] != 0; /* unset = the tuning's, which enables it */
-    return RSS_OK;
+    uint32_t buf[256] = {0};
+    int ret = RSS_ERR_IO;
+
+    pthread_mutex_lock(&ctx->lock);
+    if (ctx->running && vendor_isp_init() == HD_OK) {
+        if (vendor_isp_get_iq(NVT_IQT_WDR_PARAM, buf) == HD_OK) {
+            *enabled = buf[1] ? 1 : 0;
+            ret = RSS_OK;
+        }
+        vendor_isp_uninit();
+    }
+    pthread_mutex_unlock(&ctx->lock);
+    return ret;
 }
 
 /* raptor's defog strength (uint8): 0 turns the IQ defog off, anything else
- * on with the tuning's own strength. The stock tuning ships it off. */
+ * on with the tuning's own strength. rvd sends it at start, 128 when
+ * [image] leaves it unset: that keeps the tuning's own defog (off in the
+ * stock tuning). */
 static int nvt_isp_set_defog_adv(void *ctx, const void *attr)
 {
-    return img_set(ctx, NVT_IMG_DEFOG, *(const uint8_t *)attr ? 1 : 0);
+    uint8_t v = *(const uint8_t *)attr;
+    if (v == 128)
+        return RSS_OK;
+    return img_set(ctx, NVT_IMG_DEFOG, v ? 1 : 0);
 }
 
 static int nvt_isp_set_defog(void *ctx, int enable)
@@ -2115,8 +2141,19 @@ static int nvt_isp_set_defog_strength(void *ctx, int val)
 static int nvt_isp_get_defog_strength(void *vctx, uint8_t *val)
 {
     rss_hal_ctx_t *ctx = vctx;
-    *val = ctx->img[NVT_IMG_DEFOG] > 0 ? 128 : 0;
-    return RSS_OK;
+    uint32_t buf[64] = {0};
+    int ret = RSS_ERR_IO;
+
+    pthread_mutex_lock(&ctx->lock);
+    if (ctx->running && vendor_isp_init() == HD_OK) {
+        if (vendor_isp_get_iq(NVT_IQT_DEFOG_PARAM, buf) == HD_OK) {
+            *val = buf[1] ? 128 : 0;
+            ret = RSS_OK;
+        }
+        vendor_isp_uninit();
+    }
+    pthread_mutex_unlock(&ctx->lock);
+    return ret;
 }
 
 static int nvt_isp_set_antiflicker(void *ctx, rss_antiflicker_t mode)
