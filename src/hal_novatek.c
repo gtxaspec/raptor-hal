@@ -107,7 +107,8 @@ typedef struct {
     uint32_t bs_size;
     HD_VIDEOENC_BS bs;
     bool held;
-    bool snap_out; /* keeps its source frame for snapshots */
+    bool snap_out;          /* keeps its source frame for snapshots */
+    HD_VIDEO_PXLFMT pxlfmt; /* processor output, encoder input */
     rss_nal_unit_t nals[VENC_BS_PACK_MAX];
     uint32_t seq;
     /* JPEG taken from an H.26x channel's source frame (TRIG_SNAPSHOT),
@@ -912,6 +913,7 @@ static int nvt_enc_create_channel(void *vctx, int chn, const rss_video_config_t 
     HD_VIDEOPROC_OUT pout = {0};
     HD_VIDEOENC_PATH_CONFIG pcfg = {0};
     HD_VIDEOENC_IN ein = {0};
+    HD_RESULT hr;
     int ret;
 
     if (!c || !cfg)
@@ -967,14 +969,24 @@ static int nvt_enc_create_channel(void *vctx, int chn, const rss_video_config_t 
     }
     pout.dim.w = cfg->width;
     pout.dim.h = cfg->height;
-    pout.pxlfmt = HD_VIDEO_PXLFMT_YUV420;
+    /* Stock feeds its 4K encoder compressed frames: a fraction of the DRAM
+     * traffic of plain YUV between processor and encoder, so less heat. */
+    c->pxlfmt = cfg->codec != RSS_CODEC_JPEG && cfg->width > 1920 ? HD_VIDEO_PXLFMT_YUV420_NVX2
+                                                                  : HD_VIDEO_PXLFMT_YUV420;
+    pout.pxlfmt = c->pxlfmt;
     pout.dir = HD_VIDEO_DIR_NONE;
     pout.frc = HD_VIDEO_FRC_RATIO(1, 1);
     /* A snapshot channel takes only every n-th frame from the ISP, so the
      * JPEG engine never sees the full sensor rate. */
     if (cfg->codec == RSS_CODEC_JPEG && ctx->cap_fps > c->cfg.fps_num)
         pout.frc = HD_VIDEO_FRC_RATIO(c->cfg.fps_num, ctx->cap_fps);
-    if (hd_videoproc_set(c->prc, HD_VIDEOPROC_PARAM_OUT, &pout) != HD_OK) {
+    hr = hd_videoproc_set(c->prc, HD_VIDEOPROC_PARAM_OUT, &pout);
+    if (hr != HD_OK && c->pxlfmt != HD_VIDEO_PXLFMT_YUV420) {
+        LOG_WARN("chn%d: compressed output refused, plain YUV", chn);
+        c->pxlfmt = pout.pxlfmt = HD_VIDEO_PXLFMT_YUV420;
+        hr = hd_videoproc_set(c->prc, HD_VIDEOPROC_PARAM_OUT, &pout);
+    }
+    if (hr != HD_OK) {
         LOG_ERR("chn%d: videoproc output %ux%u rejected", chn, cfg->width, cfg->height);
         goto close_prc;
     }
@@ -999,7 +1011,7 @@ static int nvt_enc_create_channel(void *vctx, int chn, const rss_video_config_t 
         goto close_enc;
     }
     ein.dir = HD_VIDEO_DIR_NONE;
-    ein.pxl_fmt = HD_VIDEO_PXLFMT_YUV420;
+    ein.pxl_fmt = c->pxlfmt;
     ein.dim.w = cfg->width;
     ein.dim.h = cfg->height;
     ein.frc = HD_VIDEO_FRC_RATIO(1, 1);
