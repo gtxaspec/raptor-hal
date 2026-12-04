@@ -91,6 +91,8 @@ enum {
     NVT_IMG_AE_COMP,
     NVT_IMG_ANTIFLICKER,
     NVT_IMG_NIGHT,
+    NVT_IMG_WDR,
+    NVT_IMG_DEFOG,
     NVT_IMG_MAX
 };
 
@@ -483,6 +485,7 @@ extern HD_RESULT vendor_isp_uninit(void);
 extern HD_RESULT vendor_isp_set_ae(uint32_t item, void *p);
 extern HD_RESULT vendor_isp_set_awb(uint32_t item, void *p);
 extern HD_RESULT vendor_isp_set_iq(uint32_t item, void *p);
+extern HD_RESULT vendor_isp_get_iq(uint32_t item, void *p);
 extern HD_RESULT vendor_isp_set_common(uint32_t item, void *p);
 extern HD_RESULT vendor_isp_get_common(uint32_t item, void *p);
 
@@ -1934,6 +1937,10 @@ static int nvt_sys_get_timestamp(void *vctx, int64_t *ts)
 #define NVT_IQT_NIGHT_MODE 15
 #define NVT_IQT_HUE_SHIFT 20
 #define NVT_IQT_3DNR_LV 22
+/* {id, IQ_WDR_PARAM} / {id, IQ_DEFOG_PARAM}: both open with BOOL enable.
+ * Read whole, change enable, write back (0x2e8 / 0x88 bytes). */
+#define NVT_IQT_WDR_PARAM 45
+#define NVT_IQT_DEFOG_PARAM 46
 #define NVT_AET_FREQUENCY 12
 #define NVT_AET_EV 14
 #define NVT_AE_EV_0 16 /* AE_EV_00 of 33 steps, AE_EV_N4..AE_EV_P4 */
@@ -1993,6 +2000,17 @@ static void img_apply(rss_hal_ctx_t *ctx, int which)
         int step = NVT_AE_EV_0 + (v - 128) * NVT_AE_EV_0 / 122;
         p.val = (uint32_t)(step < 0 ? 0 : step > 2 * NVT_AE_EV_0 ? 2 * NVT_AE_EV_0 : step);
         r = vendor_isp_set_ae(NVT_AET_EV, &p);
+        break;
+    }
+    case NVT_IMG_WDR:
+    case NVT_IMG_DEFOG: {
+        uint32_t item = which == NVT_IMG_WDR ? NVT_IQT_WDR_PARAM : NVT_IQT_DEFOG_PARAM;
+        uint32_t buf[256] = {0};
+        r = vendor_isp_get_iq(item, buf);
+        if (r == HD_OK) {
+            buf[1] = v ? 1 : 0;
+            r = vendor_isp_set_iq(item, buf);
+        }
         break;
     }
     case NVT_IMG_ANTIFLICKER:
@@ -2063,6 +2081,42 @@ static int nvt_isp_set_temper(void *ctx, int v)
 static int nvt_isp_set_ae_comp(void *ctx, int v)
 {
     return img_set(ctx, NVT_IMG_AE_COMP, v);
+}
+
+static int nvt_isp_wdr_enable(void *ctx, int enable)
+{
+    return img_set(ctx, NVT_IMG_WDR, enable ? 1 : 0);
+}
+
+static int nvt_isp_wdr_get_enable(void *vctx, int *enabled)
+{
+    rss_hal_ctx_t *ctx = vctx;
+    *enabled = ctx->img[NVT_IMG_WDR] != 0; /* unset = the tuning's, which enables it */
+    return RSS_OK;
+}
+
+/* raptor's defog strength (uint8): 0 turns the IQ defog off, anything else
+ * on with the tuning's own strength. The stock tuning ships it off. */
+static int nvt_isp_set_defog_adv(void *ctx, const void *attr)
+{
+    return img_set(ctx, NVT_IMG_DEFOG, *(const uint8_t *)attr ? 1 : 0);
+}
+
+static int nvt_isp_set_defog(void *ctx, int enable)
+{
+    return img_set(ctx, NVT_IMG_DEFOG, enable ? 1 : 0);
+}
+
+static int nvt_isp_set_defog_strength(void *ctx, int val)
+{
+    return img_set(ctx, NVT_IMG_DEFOG, val ? 1 : 0);
+}
+
+static int nvt_isp_get_defog_strength(void *vctx, uint8_t *val)
+{
+    rss_hal_ctx_t *ctx = vctx;
+    *val = ctx->img[NVT_IMG_DEFOG] > 0 ? 128 : 0;
+    return RSS_OK;
 }
 
 static int nvt_isp_set_antiflicker(void *ctx, rss_antiflicker_t mode)
@@ -2183,6 +2237,12 @@ static const rss_hal_ops_t nvt_ops = {
     .isp_set_temper_strength = nvt_isp_set_temper,
     .isp_set_ae_comp = nvt_isp_set_ae_comp,
     .isp_set_antiflicker = nvt_isp_set_antiflicker,
+    .isp_wdr_enable = nvt_isp_wdr_enable,
+    .isp_wdr_get_enable = nvt_isp_wdr_get_enable,
+    .isp_set_defog_strength_adv = nvt_isp_set_defog_adv,
+    .isp_set_defog = nvt_isp_set_defog,
+    .isp_set_defog_strength = nvt_isp_set_defog_strength,
+    .isp_get_defog_strength = nvt_isp_get_defog_strength,
     .isp_set_running_mode = nvt_isp_set_running_mode,
     .osd_set_pool_size = nvt_osd_set_pool_size,
     .osd_create_group = nvt_osd_noop_grp,
@@ -2255,6 +2315,8 @@ rss_hal_ctx_t *rss_hal_create_backend(const char *backend)
     ctx->caps.has_gop_attr = true;
     ctx->caps.has_jpeg = true;
     ctx->caps.has_osd = true;
+    ctx->caps.has_wdr = true;
+    ctx->caps.has_defog = true;
     ctx->caps.max_osd_groups = NVT_MAX_CHN;
     ctx->caps.max_osd_regions = NVT_OSD_MAX_RGN;
     ctx->caps.max_sensors = 1;
