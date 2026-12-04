@@ -107,8 +107,16 @@ typedef struct {
     uint32_t bs_size;
     HD_VIDEOENC_BS bs;
     bool held;
+    bool snap_out; /* keeps its source frame for snapshots */
     rss_nal_unit_t nals[VENC_BS_PACK_MAX];
     uint32_t seq;
+    /* JPEG taken from an H.26x channel's source frame (TRIG_SNAPSHOT),
+     * -1 = a JPEG encoder path of its own */
+    int snap_src;
+    UINT32 snap_pa;
+    void *snap_va;
+    UINT32 snap_size;
+    int64_t snap_due;
 } nvt_chn_t;
 
 typedef struct {
@@ -810,8 +818,91 @@ static int set_enc_out(nvt_chn_t *c)
     }
     out.h26x.gop_num = c->cfg.gop_length ? c->cfg.gop_length : 2 * c->cfg.fps_num;
     out.h26x.svc_layer = HD_SVC_DISABLE;
+    out.h26x.source_output = c->snap_out;
     return hd_videoenc_set(c->enc, HD_VIDEOENC_PARAM_OUT_ENC_PARAM, &out) == HD_OK ? RSS_OK
                                                                                    : RSS_ERR_INVAL;
+}
+
+static int snap_create(rss_hal_ctx_t *ctx, int chn, nvt_chn_t *c)
+{
+    for (int i = 0; i < NVT_MAX_CHN; i++) {
+        nvt_chn_t *s = &ctx->chn[i];
+        if (i == chn || !s->open || !s->snap_out || s->cfg.width != c->cfg.width ||
+            s->cfg.height != c->cfg.height)
+            continue;
+        /* a busy 4K frame at quality 90 stays well under w*h/2 */
+        c->snap_size = c->cfg.width * c->cfg.height / 2;
+        if (hd_common_mem_alloc("snap", &c->snap_pa, &c->snap_va, c->snap_size, DDR_ID0) != HD_OK) {
+            LOG_ERR("chn%d: no memory for snapshots", chn);
+            return RSS_ERR_NOMEM;
+        }
+        c->snap_src = i;
+        c->open = true;
+        LOG_INFO("chn%d: JPEG %ux%u from chn%d's encoder", chn, c->cfg.width, c->cfg.height, i);
+        return RSS_OK;
+    }
+    LOG_ERR("chn%d: JPEG %ux%u needs a stream of that size under HDR", chn, c->cfg.width,
+            c->cfg.height);
+    return RSS_ERR_NOTSUP;
+}
+
+static void sleep_us(int64_t us)
+{
+    struct timespec ts = {.tv_sec = us / 1000000, .tv_nsec = (us % 1000000) * 1000};
+
+    nanosleep(&ts, NULL);
+}
+
+static int snap_poll(rss_hal_ctx_t *ctx, nvt_chn_t *c, uint32_t timeout_ms)
+{
+    int64_t now = nvt_now_us(), wait = c->snap_due - now;
+
+    if (!ctx->chn[c->snap_src].started)
+        wait = (int64_t)timeout_ms * 1000;
+    if (wait > 0) {
+        if (wait > (int64_t)timeout_ms * 1000) {
+            sleep_us((int64_t)timeout_ms * 1000);
+            return RSS_ERR_TIMEOUT;
+        }
+        sleep_us(wait);
+    }
+    return RSS_OK;
+}
+
+static int snap_get(rss_hal_ctx_t *ctx, nvt_chn_t *c, rss_frame_t *frame)
+{
+    nvt_chn_t *s = &ctx->chn[c->snap_src];
+    HD_H26XENC_TRIG_SNAPSHOT t = {0};
+    int64_t now = nvt_now_us();
+    HD_RESULT r;
+
+    if (!s->started)
+        return RSS_ERR_TIMEOUT;
+    t.phy_addr = c->snap_pa;
+    t.size = c->snap_size;
+    t.image_quality = c->cfg.init_qp > 0 && c->cfg.init_qp <= 100 ? (UINT32)c->cfg.init_qp : 75;
+    c->snap_due = now + (int64_t)1000000 * c->cfg.fps_den / c->cfg.fps_num;
+    /* documented as set-only, though it hands back the size it wrote */
+    r = hd_videoenc_set(s->enc, HD_VIDEOENC_PARAM_OUT_TRIG_SNAPSHOT, &t);
+    if (r != HD_OK || !t.size || t.size > c->snap_size) {
+        if (!c->seq)
+            LOG_ERR("snapshot from chn%d failed: %d, %u bytes", c->snap_src, r, (unsigned)t.size);
+        return RSS_ERR_IO;
+    }
+    hd_common_mem_flush_cache(c->snap_va, t.size);
+    c->nals[0].data = c->snap_va;
+    c->nals[0].length = t.size;
+    c->nals[0].type = RSS_NAL_JPEG_FRAME;
+    c->nals[0].frame_end = true;
+    frame->nals = c->nals;
+    frame->nal_count = 1;
+    frame->codec = RSS_CODEC_JPEG;
+    frame->timestamp = now;
+    frame->seq = c->seq++;
+    frame->is_key = true;
+    frame->_priv = c;
+    c->held = true;
+    return RSS_OK;
 }
 
 static int nvt_enc_create_channel(void *vctx, int chn, const rss_video_config_t *cfg)
@@ -836,9 +927,17 @@ static int nvt_enc_create_channel(void *vctx, int chn, const rss_video_config_t 
     pthread_mutex_lock(&ctx->lock);
     memset(c, 0, sizeof(*c));
     c->cfg = *cfg;
+    c->snap_src = -1;
     if (!c->cfg.fps_num) {
         c->cfg.fps_num = 30;
         c->cfg.fps_den = 1;
+    }
+    c->snap_out = ctx->hdr && cfg->codec != RSS_CODEC_JPEG;
+    /* The HDR pipeline takes no processor outputs beyond the streams', so
+     * a JPEG comes from the encoder of the stream with the same size. */
+    if (ctx->hdr && cfg->codec == RSS_CODEC_JPEG) {
+        ret = snap_create(ctx, chn, c);
+        goto out;
     }
 
     ret = cap_configure(ctx, &c->cfg);
@@ -893,6 +992,7 @@ static int nvt_enc_create_channel(void *vctx, int chn, const rss_video_config_t 
     pcfg.max_mem.enc_buf_ms = 3000;
     pcfg.max_mem.svc_layer = HD_SVC_DISABLE;
     pcfg.max_mem.ltr = FALSE;
+    pcfg.max_mem.source_output = ctx->hdr && cfg->codec != RSS_CODEC_JPEG;
     pcfg.isp_id = 0;
     if (hd_videoenc_set(c->enc, HD_VIDEOENC_PARAM_PATH_CONFIG, &pcfg) != HD_OK) {
         LOG_ERR("chn%d: encoder memory config rejected", chn);
@@ -953,6 +1053,12 @@ static int nvt_enc_destroy_channel(void *vctx, int chn)
     if (c->started)
         nvt_enc_stop(vctx, chn);
     pthread_mutex_lock(&ctx->lock);
+    if (c->snap_src >= 0) {
+        hd_common_mem_free(c->snap_pa, c->snap_va);
+        c->open = false;
+        pthread_mutex_unlock(&ctx->lock);
+        return RSS_OK;
+    }
     hd_videoproc_unbind(HD_VIDEOPROC_OUT(0, chn));
     hd_videoenc_close(c->enc);
     hd_videoproc_close(c->prc);
@@ -972,6 +1078,10 @@ static int nvt_enc_start(void *vctx, int chn)
         return RSS_ERR_INVAL;
     if (c->started)
         return RSS_OK;
+    if (c->snap_src >= 0) {
+        c->started = true;
+        return RSS_OK;
+    }
 
     pthread_mutex_lock(&ctx->lock);
     /* direct: capture may only start once a processor path runs */
@@ -1025,6 +1135,11 @@ static int nvt_enc_stop(void *vctx, int chn)
 
     if (!c || !c->started)
         return RSS_OK;
+    if (c->snap_src >= 0) {
+        c->held = false;
+        c->started = false;
+        return RSS_OK;
+    }
     pthread_mutex_lock(&ctx->lock);
     if (c->held) {
         hd_videoenc_release_out_buf(c->enc, &c->bs);
@@ -1046,6 +1161,8 @@ static int nvt_enc_poll(void *vctx, int chn, uint32_t timeout_ms)
 
     if (!c || !c->started)
         return RSS_ERR_INVAL;
+    if (c->snap_src >= 0)
+        return snap_poll(vctx, c, timeout_ms);
     pl.path_id = c->enc;
     if (hd_videoenc_poll_list(&pl, 1, (INT32)timeout_ms) != HD_OK || !pl.revent.event)
         return RSS_ERR_TIMEOUT;
@@ -1100,6 +1217,8 @@ static int nvt_enc_get_frame(void *vctx, int chn, rss_frame_t *frame)
         return RSS_ERR_INVAL;
     if (c->held)
         return RSS_ERR_BUSY;
+    if (c->snap_src >= 0)
+        return snap_get(vctx, c, frame);
     r = hd_videoenc_pull_out_buf(c->enc, &c->bs, 0);
     if (r != HD_OK)
         return r == HD_ERR_TIMEDOUT ? RSS_ERR_TIMEOUT : RSS_ERR_IO;
@@ -1134,6 +1253,10 @@ static int nvt_enc_release_frame(void *vctx, int chn, rss_frame_t *frame)
     (void)frame;
     if (!c || !c->held)
         return RSS_ERR_INVAL;
+    if (c->snap_src >= 0) {
+        c->held = false;
+        return RSS_OK;
+    }
     hd_videoenc_release_out_buf(c->enc, &c->bs);
     c->held = false;
     return RSS_OK;
@@ -1146,6 +1269,8 @@ static int nvt_enc_request_idr(void *vctx, int chn)
 
     if (!c || !c->open)
         return RSS_ERR_INVAL;
+    if (c->snap_src >= 0)
+        return RSS_OK;
     return hd_videoenc_set(c->enc, HD_VIDEOENC_PARAM_OUT_REQUEST_IFRAME, &req) == HD_OK
                ? RSS_OK
                : RSS_ERR_IO;
@@ -1166,6 +1291,8 @@ static int nvt_enc_set_rc_mode(void *vctx, int chn, rss_rc_mode_t mode, uint32_t
 
     if (!c || !c->open)
         return RSS_ERR_INVAL;
+    if (c->snap_src >= 0)
+        return RSS_ERR_NOTSUP;
     ret = set_rc(c, mode, bitrate);
     return ret == RSS_OK ? apply_live(c) : ret;
 }
@@ -1185,6 +1312,8 @@ static int nvt_enc_set_gop(void *vctx, int chn, uint32_t gop)
 
     if (!c || !c->open || !gop)
         return RSS_ERR_INVAL;
+    if (c->snap_src >= 0)
+        return RSS_ERR_NOTSUP;
     c->cfg.gop_length = gop;
     if (set_enc_out(c) != RSS_OK)
         return RSS_ERR_INVAL;
@@ -1338,6 +1467,9 @@ static int nvt_osd_register_region(void *vctx, int handle, int grp)
 
     if (!r || grp < 0 || grp >= NVT_MAX_CHN || !ctx->chn[grp].open)
         return RSS_ERR_INVAL;
+    /* a snapshot is its source stream's frame, stamps included */
+    if (ctx->chn[grp].snap_src >= 0)
+        return RSS_ERR_NOTSUP;
     g = &r->g[grp];
     if (g->reg)
         return RSS_OK;
