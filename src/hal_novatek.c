@@ -43,6 +43,9 @@
 /* RAW12 at 4K30 outruns the IPP's raw DRAM path (23 fps); stock captures
  * RAW10 too. */
 #define NVT_RAW_FMT HD_VIDEO_PXLFMT_RAW10
+/* HD_VIDEOPROC_CFG / _CFG_STRIP_LV4 from the ImageApp headers (not in hdal) */
+#define NVT_VPRC_CFG 0x000f0000
+#define NVT_VPRC_CFG_STRIP_LV4 0x00030000
 
 #define NVT_PCM_MAX_SPF 1024
 
@@ -129,6 +132,7 @@ struct rss_hal_ctx {
     pthread_mutex_t lock;
 
     bool inited;
+    bool hdr;    /* sensor two-exposure HDR ([sensor] boot = 1) */
     bool direct; /* capture feeds the processor directly, no raw frame in DRAM */
     bool cap_bound;
     char sensor[32];
@@ -138,6 +142,7 @@ struct rss_hal_ctx {
     bool cap_configured;
     int running;
     uint32_t cap_fps;
+    uint32_t cap_w, cap_h;
     int hflip, vflip;
     uint32_t base_mirror, base_flip;
     /* Image controls, raptor's 0-255 scale (128 = neutral); -1 = unset. */
@@ -253,12 +258,17 @@ static int detect_sensor(char *name, size_t len)
 
 /* ── lifecycle ── */
 
-static int nvt_mem_init(void)
+static HD_VIDEO_PXLFMT nvt_rawfmt(const rss_hal_ctx_t *ctx)
+{
+    return ctx->hdr ? HD_VIDEO_PXLFMT_RAW10_SHDR2 : NVT_RAW_FMT;
+}
+
+static int nvt_mem_init(bool hdr)
 {
     HD_COMMON_MEM_INIT_CONFIG mem = {0};
     /* RAW12 frame plus the CA (32x32) and LA (32x32) statistics windows
      * and the 0x200 debug header the capture driver prepends. */
-    uint32_t raw = 0x200 + ((NVT_MAX_W * 12 / 8 + 3) & ~3u) * NVT_MAX_H + ((32 * 32 << 3) << 1) +
+    uint32_t raw = 0x200 + ((NVT_MAX_W * 10 / 8 + 3) & ~3u) * NVT_MAX_H + ((32 * 32 << 3) << 1) +
                    ((32 * 32 << 1) << 1);
     uint32_t yuv = 0x200 + NVT_MAX_W * NVT_MAX_H * 3 / 2;
     uint32_t yuv_sub = 0x200 + 1920 * 1080 * 3 / 2;
@@ -270,6 +280,13 @@ static int nvt_mem_init(void)
     mem.pool_info[1].type = HD_COMMON_MEM_COMMON_POOL;
     mem.pool_info[1].blk_size = yuv;
     mem.pool_info[1].blk_cnt = 3;
+    if (hdr) {
+        /* direct capture writes no raw frame; 3DNR's reference frame and
+         * the JPEG paths need the extra YUV blocks */
+        mem.pool_info[0].blk_size = 0x1000;
+        mem.pool_info[0].blk_cnt = 1;
+        mem.pool_info[1].blk_cnt = 8;
+    }
     mem.pool_info[1].ddr_id = DDR_ID0;
     mem.pool_info[2].type = HD_COMMON_MEM_COMMON_POOL;
     mem.pool_info[2].blk_size = yuv_sub;
@@ -311,7 +328,10 @@ static int nvt_init(void *vctx, const rss_multi_sensor_config_t *multi)
         LOG_ERR("hd_common_init failed");
         return RSS_ERR_IO;
     }
-    ret = nvt_mem_init();
+    ctx->hdr = multi && multi->sensor_count > 0 && multi->sensors[0].default_boot == 1;
+    if (ctx->hdr && hd_common_sysconfig(NVT_VPRC_CFG, 0, NVT_VPRC_CFG_STRIP_LV4, 0) != HD_OK)
+        LOG_WARN("stripe level 4 not accepted");
+    ret = nvt_mem_init(ctx->hdr);
     if (ret != RSS_OK) {
         LOG_ERR("hd_common_mem_init failed (debugfs mounted?)");
         hd_common_uninit();
@@ -334,12 +354,17 @@ static int nvt_init(void *vctx, const rss_multi_sensor_config_t *multi)
     for (int i = 0; i < HD_VIDEOCAP_SEN_SER_MAX_DATALANE; i++)
         drv.sen_cfg.sen_dev.pin_cfg.sen_2_serial_pin_map[i] = pins.pin_map[i];
 
+    if (ctx->hdr)
+        drv.sen_cfg.shdr_map =
+            HD_VIDEOCAP_SHDR_MAP(HD_VIDEOCAP_HDR_SENSOR1, HD_VIDEOCAP_0 | HD_VIDEOCAP_1);
     if (hd_videocap_open(0, (HD_OUT_ID)HD_VIDEOCAP_0_CTRL, &ctx->cap_ctrl) != HD_OK ||
         hd_videocap_set(ctx->cap_ctrl, HD_VIDEOCAP_PARAM_DRV_CONFIG, &drv) != HD_OK) {
         LOG_ERR("sensor %s: capture driver config rejected", drv.sen_cfg.sen_dev.driver_name);
         goto fail;
     }
     ctl.func = HD_VIDEOCAP_FUNC_AE | HD_VIDEOCAP_FUNC_AWB;
+    if (ctx->hdr)
+        ctl.func |= HD_VIDEOCAP_FUNC_SHDR;
     hd_videocap_set(ctx->cap_ctrl, HD_VIDEOCAP_PARAM_CTRL, &ctl);
 
     if (hd_videoproc_open(0, (HD_OUT_ID)HD_VIDEOPROC_0_CTRL, &ctx->prc_ctrl) != HD_OK)
@@ -348,19 +373,32 @@ static int nvt_init(void *vctx, const rss_multi_sensor_config_t *multi)
     pdev.isp_id = 0;
     pdev.in_max.dim.w = NVT_MAX_W;
     pdev.in_max.dim.h = NVT_MAX_H;
-    pdev.in_max.pxlfmt = NVT_RAW_FMT;
+    pdev.in_max.pxlfmt = nvt_rawfmt(ctx);
     pdev.in_max.frc = HD_VIDEO_FRC_RATIO(1, 1);
+    /* The stock recorder's set. Through DRAM (linear) 3DNR costs a few 4K
+     * frames a minute, so it only runs with direct HDR capture. */
+    pdev.ctrl_max.func =
+        HD_VIDEOPROC_FUNC_WDR | HD_VIDEOPROC_FUNC_DEFOG | HD_VIDEOPROC_FUNC_COLORNR;
+    if (ctx->hdr)
+        pdev.ctrl_max.func |= HD_VIDEOPROC_FUNC_SHDR | HD_VIDEOPROC_FUNC_3DNR;
     if (hd_videoproc_set(ctx->prc_ctrl, HD_VIDEOPROC_PARAM_DEV_CONFIG, &pdev) != HD_OK) {
         LOG_ERR("videoproc device config rejected");
         goto fail;
     }
-    hd_videoproc_set(ctx->prc_ctrl, HD_VIDEOPROC_PARAM_CTRL, &pctl);
+    pctl.func = pdev.ctrl_max.func;
+    /* An io id, not an index: with 3DNR set, 0 fails the whole call inside
+     * libhdal (-32, no ioctl) while /proc still shows the requested func. */
+    pctl.ref_path_3dnr = HD_VIDEOPROC_0_OUT_0;
+    ret = hd_videoproc_set(ctx->prc_ctrl, HD_VIDEOPROC_PARAM_CTRL, &pctl);
+    if (ret != HD_OK)
+        LOG_WARN("videoproc functions %08x rejected (%d)", (unsigned)pctl.func, ret);
 
     if (hd_videocap_open(HD_VIDEOCAP_0_IN_0, HD_VIDEOCAP_0_OUT_0, &ctx->cap_path) != HD_OK)
         goto fail;
-    /* Through DRAM the IPP takes about 22 4K frames a second at its 360 MHz
-     * clock; the stock recorder runs capture direct into it for 4K30. */
-    {
+    /* HDR: the two exposures go straight into the IPP, as in the stock
+     * recorder. Direct capture works only with the 10-bit HDR sensor mode;
+     * linear frames overflow the IFE input. */
+    if (ctx->hdr) {
         HD_VIDEOCAP_FUNC_CONFIG cfn = {.out_func = HD_VIDEOCAP_OUTFUNC_DIRECT};
         HD_VIDEOPROC_FUNC_CONFIG pfn = {.in_func = HD_VIDEOPROC_INFUNC_DIRECT};
         if (hd_videocap_set(ctx->cap_path, HD_VIDEOCAP_PARAM_FUNC_CONFIG, &cfn) == HD_OK) {
@@ -372,7 +410,7 @@ static int nvt_init(void *vctx, const rss_multi_sensor_config_t *multi)
             }
         }
         if (!ctx->direct)
-            LOG_WARN("direct capture not accepted: raw frames go through DRAM");
+            LOG_WARN("direct capture not accepted: HDR frames go through DRAM");
     }
     /* direct: the bind waits for the first processor path (cap_bind) */
     if (!ctx->direct) {
@@ -382,8 +420,8 @@ static int nvt_init(void *vctx, const rss_multi_sensor_config_t *multi)
     }
 
     ctx->inited = true;
-    LOG_INFO("HDAL up: sensor nvt_sen_%s, %d MIPI lanes%s", ctx->sensor, pins.lanes,
-             ctx->direct ? ", direct capture" : "");
+    LOG_INFO("HDAL up: sensor nvt_sen_%s, %d MIPI lanes, %s", ctx->sensor, pins.lanes,
+             ctx->hdr ? (ctx->direct ? "HDR, direct capture" : "HDR") : "linear");
     return RSS_OK;
 
 fail:
@@ -519,7 +557,7 @@ static const uint8_t *fdt_prop(const uint8_t *fdt, long node_off, const char *na
     return NULL;
 }
 
-static void load_tuning(const char *sensor)
+static void load_tuning(const char *sensor, bool hdr)
 {
     static const struct {
         const char *node;
@@ -561,6 +599,8 @@ static void load_tuning(const char *sensor)
         if ((v = fdt_prop(fdt, s0, "awb_path", &l)) && l < sizeof(awbp))
             memcpy(awbp, v, l);
         if ((v = fdt_prop(fdt, s0, "iq_path", &l)) && l < sizeof(iq))
+            memcpy(iq, v, l);
+        if (hdr && (v = fdt_prop(fdt, s0, "iq_path_hdr", &l)) && l < sizeof(iq))
             memcpy(iq, v, l);
     }
     if (vendor_isp_init() != HD_OK) {
@@ -619,21 +659,34 @@ static int cap_configure(rss_hal_ctx_t *ctx, const rss_video_config_t *cfg)
     in.frc = HD_VIDEO_FRC_RATIO(cfg->fps_num, cfg->fps_den ? cfg->fps_den : 1);
     in.dim.w = cfg->width;
     in.dim.h = cfg->height;
-    in.pxlfmt = NVT_RAW_FMT;
-    in.out_frame_num = HD_VIDEOCAP_SEN_FRAME_NUM_1;
+    in.pxlfmt = nvt_rawfmt(ctx);
+    in.out_frame_num = ctx->hdr ? HD_VIDEOCAP_SEN_FRAME_NUM_2 : HD_VIDEOCAP_SEN_FRAME_NUM_1;
     if (hd_videocap_set(ctx->cap_path, HD_VIDEOCAP_PARAM_IN, &in) != HD_OK) {
-        LOG_ERR("no sensor mode for %ux%u@%u/%u", cfg->width, cfg->height, cfg->fps_num,
-                cfg->fps_den);
+        if (ctx->hdr)
+            LOG_ERR("no HDR sensor mode for %ux%u@%u/%u: HDR needs [sensor] boot = 0 here",
+                    cfg->width, cfg->height, cfg->fps_num, cfg->fps_den);
+        else
+            LOG_ERR("no sensor mode for %ux%u@%u/%u", cfg->width, cfg->height, cfg->fps_num,
+                    cfg->fps_den);
         return RSS_ERR_INVAL;
     }
-    crop.mode = HD_CROP_OFF;
-    hd_videocap_set(ctx->cap_path, HD_VIDEOCAP_PARAM_IN_CROP, &crop);
-    out.pxlfmt = NVT_RAW_FMT;
+    /* Sensor modes read out a few spare pixels round the active area
+     * (3856x2180 for 4K); take the centred window, as the stock recorder. */
+    crop.mode = HD_CROP_ON;
+    crop.win.rect.x = -1;
+    crop.win.rect.y = -1;
+    crop.win.rect.w = cfg->width;
+    crop.win.rect.h = cfg->height;
+    if (hd_videocap_set(ctx->cap_path, HD_VIDEOCAP_PARAM_IN_CROP, &crop) != HD_OK)
+        LOG_WARN("capture crop %ux%u rejected", cfg->width, cfg->height);
+    out.pxlfmt = nvt_rawfmt(ctx);
     out.dir = HD_VIDEO_DIR_NONE;
     if (hd_videocap_set(ctx->cap_path, HD_VIDEOCAP_PARAM_OUT, &out) != HD_OK)
         return RSS_ERR_INVAL;
     ctx->cap_configured = true;
     ctx->cap_fps = cfg->fps_den ? cfg->fps_num / cfg->fps_den : cfg->fps_num;
+    ctx->cap_w = cfg->width;
+    ctx->cap_h = cfg->height;
     return RSS_OK;
 }
 
@@ -789,6 +842,17 @@ static int nvt_enc_create_channel(void *vctx, int chn, const rss_video_config_t 
     ret = RSS_ERR_IO;
     if (hd_videoproc_open(HD_VIDEOPROC_0_IN_0, HD_VIDEOPROC_OUT(0, chn), &c->prc) != HD_OK)
         goto out;
+    if (ctx->direct) {
+        /* nothing upstream hands the processor the frame format in direct mode */
+        HD_VIDEOPROC_IN pin = {0};
+        pin.dim.w = ctx->cap_w;
+        pin.dim.h = ctx->cap_h;
+        pin.pxlfmt = nvt_rawfmt(ctx);
+        pin.dir = HD_VIDEO_DIR_NONE;
+        pin.frc = HD_VIDEO_FRC_RATIO(1, 1);
+        if (hd_videoproc_set(c->prc, HD_VIDEOPROC_PARAM_IN, &pin) != HD_OK)
+            LOG_WARN("chn%d: videoproc input format rejected", chn);
+    }
     if (!ctx->cap_bound) {
         if (hd_videocap_bind(HD_VIDEOCAP_0_OUT_0, HD_VIDEOPROC_0_IN_0) != HD_OK) {
             LOG_ERR("capture bind to the processor failed");
@@ -908,7 +972,7 @@ static int nvt_enc_start(void *vctx, int chn)
     if (ctx->running == 1)
         cap_apply_dir(ctx, true);
     if (!ctx->tuned) {
-        load_tuning(ctx->sensor);
+        load_tuning(ctx->sensor, ctx->hdr);
         ctx->tuned = true;
         img_apply_all(ctx);
     }
