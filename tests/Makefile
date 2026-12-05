@@ -12,11 +12,13 @@ LDFLAGS = -fsanitize=$(SAN) -lm
 TEST_SRCS = main.c log_capture.c test_tune.c test_yolo.c test_direct.c test_mode.c test_gain.c test_rc.c test_ojzdl.c
 LIB_SRCS = ../src/hal_tune.c ../src/hal_ivs_yolo.c ../src/hal_direct.c ../src/hal_mode.c ../src/hal_gain.c ../src/hal_rc.c
 # ojzdl (OJZDL=1), plain C path; no fused multiply-add, or the head floats round differently
-OJZDL_SRCS = ../src/ojzdl/ojzdl.c ../src/ojzdl/ojzdl_mxu2.c
-CFLAGS += -ffp-contract=off
+OJZDL_SRCS = ../src/ojzdl/ojzdl.c ../src/ojzdl/ojzdl_mxu2.c ../src/ojzdl/ojzdl_resize.c
+# the NN API with its ojzdl backend (log_capture.c is the log hook, not hal_log.c)
+NN_SRCS = ../src/hal_nn.c ../src/hal_nn_ojzdl.c
+CFLAGS += -ffp-contract=off -DHAL_NN_OJZDL
 
-tests: $(TEST_SRCS) $(LIB_SRCS) $(OJZDL_SRCS) ../src/hal_tune.h ../src/hal_ivs_yolo.h ../src/hal_direct.h ../src/hal_mode.h ../src/hal_gain.h ../src/hal_rc.h ../src/hal_log.h ../src/ojzdl/ojzdl.h log_capture.h yolo_vectors.h greatest.h
-	$(CC) $(CFLAGS) -o $@ $(TEST_SRCS) $(LIB_SRCS) $(OJZDL_SRCS) $(LDFLAGS)
+tests: $(TEST_SRCS) $(LIB_SRCS) $(OJZDL_SRCS) $(NN_SRCS) ../include/raptor_hal_nn.h ../src/hal_nn_internal.h ../src/hal_tune.h ../src/hal_ivs_yolo.h ../src/hal_direct.h ../src/hal_mode.h ../src/hal_gain.h ../src/hal_rc.h ../src/hal_log.h ../src/ojzdl/ojzdl.h log_capture.h yolo_vectors.h greatest.h
+	$(CC) $(CFLAGS) -o $@ $(TEST_SRCS) $(LIB_SRCS) $(OJZDL_SRCS) $(NN_SRCS) $(LDFLAGS)
 
 # hal_rc.c differs per SDK family: also build its tests against the hybrid
 # (T32), old with H.265 (T23) and old H.264-only (T20) headers

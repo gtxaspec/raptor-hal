@@ -15,6 +15,7 @@
 #include "greatest.h"
 #include "hal_ivs_yolo.h"
 #include "log_capture.h"
+#include "raptor_hal_nn.h"
 
 #include "yolo_vectors.h"
 
@@ -518,6 +519,86 @@ TEST nan_logits_dropped(void)
     PASS();
 }
 
+/* hal_nn_yolo_* on per-head tensors (what hal_nn_run gives) against
+ * hal_yolo_run on the same heads packed: the same result, byte for byte */
+static enum greatest_test_res nn_same_as_packed(const rss_ivs_jzdl_param_t *p, int iw, int ih,
+                                                const yv_head_t *const *hs, int nh)
+{
+    static hal_yolo_t y;
+    rss_ivs_detect_result_t a, b;
+    rss_nn_tensor_t in, t[3];
+    const void *data[3];
+    size_t len, at = 0;
+    float *out = pack(hs, nh, &len);
+    rss_nn_yolo_t *ny;
+
+    memset(&in, 0, sizeof(in));
+    in.dtype = RSS_NN_U8, in.rank = 3, in.dims[0] = ih, in.dims[1] = iw, in.dims[2] = 3;
+    for (int k = 0; k < nh; k++) {
+        memset(&t[k], 0, sizeof(t[k]));
+        t[k].dtype = RSS_NN_F32, t[k].rank = 3;
+        t[k].dims[0] = hs[k]->gh, t[k].dims[1] = hs[k]->gw, t[k].dims[2] = YV_C;
+        data[k] = out + at;
+        at += (size_t)hs[k]->gh * hs[k]->gw * YV_C;
+    }
+    ASSERT_EQ_FMT(RSS_OK, hal_yolo_init(&y, p, iw, ih), "%d");
+    ASSERT_EQ_FMT(RSS_OK, hal_yolo_run(&y, out, len, 640, 360, &a), "%d");
+    ny = hal_nn_yolo_create(p, &in, t, nh);
+    ASSERT(ny != NULL);
+    ASSERT_EQ_FMT(RSS_OK, hal_nn_yolo_decode(ny, data, 640, 360, &b), "%d");
+    /* and again: no state left behind */
+    ASSERT_EQ_FMT(RSS_OK, hal_nn_yolo_decode(ny, data, 640, 360, &b), "%d");
+    hal_nn_yolo_free(ny);
+    free(out);
+    ASSERT(a.count > 0);
+    ASSERT_EQ_FMT(a.count, b.count, "%d");
+    ASSERT_MEM_EQ(a.detections, b.detections, sizeof(a.detections[0]) * (size_t)a.count);
+    PASS();
+}
+
+TEST nn_yolo_same_as_packed(void)
+{
+    rss_ivs_jzdl_param_t p;
+    const yv_head_t *two[] = {&two32, &two16}, *two_r[] = {&two16, &two32};
+    const yv_head_t *three[] = {&three8, &three16, &three32};
+
+    param(&p, 0.5f, 0.45f);
+    CHECK_CALL(nn_same_as_packed(&p, YV_TWO_W, YV_TWO_H, two, 2));
+    CHECK_CALL(nn_same_as_packed(&p, YV_TWO_W, YV_TWO_H, two_r, 2));
+    CHECK_CALL(nn_same_as_packed(&p, YV_THREE_W, YV_THREE_H, three, 3));
+    memcpy(p.class_threshold, yv_clsthr, sizeof(yv_clsthr));
+    memcpy(p.anchors[2], yv_param32, sizeof(yv_param32));
+    CHECK_CALL(nn_same_as_packed(&p, YV_TWO_W, YV_TWO_H, two, 2));
+    PASS();
+}
+
+/* create() checks the heads once, logged: wrong channels, stride or type */
+TEST nn_yolo_refuses_heads_that_do_not_fit(void)
+{
+    rss_ivs_jzdl_param_t p;
+    rss_nn_tensor_t in, t;
+
+    param(&p, 0.5f, 0.45f);
+    memset(&in, 0, sizeof(in));
+    in.dtype = RSS_NN_U8, in.rank = 3, in.dims[0] = YV_TWO_H, in.dims[1] = YV_TWO_W, in.dims[2] = 3;
+    memset(&t, 0, sizeof(t));
+    t.dtype = RSS_NN_F32, t.rank = 3;
+    t.dims[0] = YV_TWO_H / 32, t.dims[1] = YV_TWO_W / 32, t.dims[2] = YV_C + 8; /* 4 classes */
+    log_capture_reset();
+    ASSERT_EQ(NULL, hal_nn_yolo_create(&p, &in, &t, 1));
+    ASSERT_EQ_FMT(1, logged.errors, "%d");
+    t.dims[2] = YV_C, t.dims[0] = YV_TWO_H / 64, t.dims[1] = YV_TWO_W / 64; /* stride 64 */
+    ASSERT_EQ(NULL, hal_nn_yolo_create(&p, &in, &t, 1));
+    t.dims[0] = YV_TWO_H / 32, t.dims[1] = YV_TWO_W / 32, t.dtype = RSS_NN_U8;
+    ASSERT_EQ(NULL, hal_nn_yolo_create(&p, &in, &t, 1));
+    ASSERT_EQ(NULL, hal_nn_yolo_create(&p, &in, &t, 0));
+    t.dtype = RSS_NN_F32;
+    rss_nn_yolo_t *ok = hal_nn_yolo_create(&p, &in, &t, 1);
+    ASSERT(ok != NULL);
+    hal_nn_yolo_free(ok);
+    PASS();
+}
+
 SUITE(yolo_suite)
 {
     RUN_TEST(two_heads_persondet_order);
@@ -537,4 +618,6 @@ SUITE(yolo_suite)
     RUN_TEST(preprocess_must_match_the_backend);
     RUN_TEST(config_out_of_range_refused);
     RUN_TEST(nan_logits_dropped);
+    RUN_TEST(nn_yolo_same_as_packed);
+    RUN_TEST(nn_yolo_refuses_heads_that_do_not_fit);
 }

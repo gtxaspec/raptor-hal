@@ -1,60 +1,49 @@
 /*
- * hal_ivs_ojzdl.c -- Standalone JZDL inference on ojzdl, the open runtime
+ * hal_ivs_ojzdl.c -- hal_jzdl_* on the NN API (raptor_hal_nn.h)
  *
  * Same C API and results as hal_ivs_jzdl.cpp (hal_jzdl_create / _detect /
- * _destroy), without Ingenic's libjzdl.m.so or libstdc++:
- *   - ojzdl runs JZDL v4/v5 models with output bit-identical to libjzdl
- *     (src/ojzdl/, MXU2 kernels on the T31);
- *   - ojzdl_resize_nv12 converts the NV12 frame with the C++ backend's formula
- *     and reproduces jzdl::resize exactly for the sizes raptor uses
- *     (640x360 -> 416x320 / 320x416);
- *   - decode + NMS are shared (hal_ivs_yolo.c).
+ * _destroy), without Ingenic's libjzdl.m.so or libstdc++. A shim: the model
+ * runs through hal_nn_* (the ojzdl backend: JZDL v4/v5 models, output
+ * bit-identical to libjzdl), the frame is fitted by hal_nn_resize_nv12
+ * (jzdl::resize exactly for 640x360 -> 416x320 / 320x416), and the boxes
+ * come from hal_nn_yolo_* (hal_ivs_yolo.c). It goes once rvd's detection
+ * moves to its own daemon.
  * Build with OJZDL=1 instead of JZDL_INCLUDE.
  *
  * Copyright (C) 2026 Thingino Project
  * SPDX-License-Identifier: MIT
  */
 
-#include "hal_internal.h"
 #include "hal_ivs_yolo.h"
-#include "ojzdl/ojzdl.h"
+#include "raptor_hal_nn.h"
 
-#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
-/* ================================================================
- * Context
- * ================================================================ */
-
 typedef struct {
-    ojzdl_net *net;
-    int input_w, input_h;
+    rss_nn_t *nn;
+    rss_nn_resize_t *rs;
+    rss_nn_yolo_t *yolo;
     int frame_w, frame_h;
-    int num_classes;
-    uint8_t *in_buf;  /* model input, input_w x input_h x 3 */
-    ojzdl_resize *rs; /* = jzdl::resize, exact for 640x360 -> model input */
-    hal_yolo_t yolo;
+    uint8_t *in_buf; /* model input, RGB */
 } ojzdl_ctx_t;
 
 static void ctx_free(ojzdl_ctx_t *c)
 {
     if (!c)
         return;
-    ojzdl_free(c->net);
+    hal_nn_yolo_free(c->yolo);
+    hal_nn_resize_free(c->rs);
+    hal_nn_free(c->nn);
     free(c->in_buf);
-    ojzdl_resize_free(c->rs);
     free(c);
 }
 
-/* ================================================================
- * C API -- create, run, destroy
- * ================================================================ */
-
 void *hal_jzdl_create(const rss_ivs_jzdl_param_t *param)
 {
-    const char *err = NULL;
+    rss_nn_tensor_t in, heads[3];
     ojzdl_ctx_t *c;
+    int nheads;
 
     if (!param)
         return NULL;
@@ -71,63 +60,41 @@ void *hal_jzdl_create(const rss_ivs_jzdl_param_t *param)
     c = calloc(1, sizeof(*c));
     if (!c)
         return NULL;
-    c->net = ojzdl_load_file(param->model_path, &err);
-    if (!c->net) {
-        HAL_LOG_ERR("JZDL: failed to load model: %s (%s)", param->model_path, err ? err : "?");
-        ctx_free(c);
-        return NULL;
-    }
-    c->input_w = ojzdl_in_w(c->net);
-    c->input_h = ojzdl_in_h(c->net);
-    if (c->input_w < 2 || c->input_h < 2) {
-        HAL_LOG_ERR("JZDL: model input %dx%d too small", c->input_w, c->input_h);
-        ctx_free(c);
-        return NULL;
-    }
-    HAL_LOG_INFO("JZDL: model loaded: %s (%dx%dx%d, ojzdl)", param->model_path, c->input_w,
-                 c->input_h, ojzdl_in_c(c->net));
-
     c->frame_w = param->width;
     c->frame_h = param->height;
-    c->num_classes = param->num_classes;
-    if (hal_yolo_init(&c->yolo, param, c->input_w, c->input_h) != RSS_OK) {
+    c->nn = hal_nn_load(param->model_path);
+    if (!c->nn || hal_nn_inputs(c->nn, &in, 1) != 1 || in.dtype != RSS_NN_U8 ||
+        (nheads = hal_nn_outputs(c->nn, heads, 3)) < 1 || nheads > 3) {
+        HAL_LOG_ERR("JZDL: failed to load model: %s", param->model_path);
         ctx_free(c);
         return NULL;
     }
-    c->in_buf = malloc((size_t)c->input_w * c->input_h * 3);
-    c->rs = ojzdl_resize_create(c->frame_w, c->frame_h, c->input_w, c->input_h);
-    if (!c->in_buf || !c->rs) {
+    c->yolo = hal_nn_yolo_create(param, &in, heads, nheads);
+    c->rs = hal_nn_resize_create(c->frame_w, c->frame_h, in.dims[1], in.dims[0]);
+    c->in_buf = malloc(in.bytes);
+    if (!c->yolo || !c->rs || !c->in_buf) {
         ctx_free(c);
         return NULL;
     }
-
-    HAL_LOG_INFO("JZDL: ready (%dx%d -> %dx%d, %d classes, conf=%.2f, nms=%.2f)", c->frame_w,
-                 c->frame_h, c->input_w, c->input_h, c->num_classes, (double)param->conf_threshold,
-                 (double)param->nms_threshold);
+    HAL_LOG_INFO("JZDL: ready (%dx%d -> %dx%d, %d classes, conf=%.2f, nms=%.2f, %s)", c->frame_w,
+                 c->frame_h, in.dims[1], in.dims[0], param->num_classes,
+                 (double)param->conf_threshold, (double)param->nms_threshold,
+                 hal_nn_backend(c->nn));
     return c;
 }
 
 int hal_jzdl_detect(void *handle, const uint8_t *nv12_data, rss_ivs_detect_result_t *result)
 {
     ojzdl_ctx_t *c = handle;
-    size_t count;
-    const float *out;
+    const void *in[1], *out[3];
 
     if (!handle || !nv12_data || !result)
         return RSS_ERR_INVAL;
-
-    if (ojzdl_resize_nv12(c->rs, nv12_data, c->in_buf) || ojzdl_input_rgb(c->net, c->in_buf) ||
-        ojzdl_forward(c->net)) {
-        result->count = 0;
+    result->count = 0;
+    in[0] = c->in_buf;
+    if (hal_nn_resize_nv12(c->rs, nv12_data, c->in_buf) || hal_nn_run(c->nn, in, out))
         return RSS_ERR;
-    }
-    out = ojzdl_output(c->net, &count);
-    if (!out) {
-        result->count = 0;
-        return RSS_OK;
-    }
-
-    return hal_yolo_run(&c->yolo, out, count, c->frame_w, c->frame_h, result);
+    return hal_nn_yolo_decode(c->yolo, out, c->frame_w, c->frame_h, result);
 }
 
 void hal_jzdl_destroy(void *handle)

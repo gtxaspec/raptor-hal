@@ -126,7 +126,7 @@ Q := @
 endif
 
 # Sources — shared across both archives
-CORE_SRCS := src/hal_caps.c
+CORE_SRCS := src/hal_caps.c src/hal_log.c
 
 VIDEO_SRCS := src/hal_encoder.c \
               src/hal_tune.c \
@@ -149,6 +149,10 @@ endif
 AUDIO_SRCS := src/hal_audio.c \
               src/hal_dmic.c
 
+# ojzdl's C: no fused multiply-add (the head floats must round as libjzdl's);
+# -O2: the runtime's loops lose ~12 % at -Os on the T31 (measured)
+OJZDL_BASE_FLAGS := -D_POSIX_C_SOURCE=200809L -ffp-contract=off -O2
+
 # Open JZDL inference: same hal_jzdl_* API, results bit-identical to libjzdl.
 # T31 only: its MXU2 kernels are what make it usable (persondet ~85 ms on the T31, like
 # libjzdl). The plain C path is ~30x slower, so other SoCs are refused.
@@ -160,11 +164,13 @@ endif
 ifneq ($(PLATFORM),T31)
 $(error OJZDL=1 is for the T31 (MXU2 kernels); on $(PLATFORM) the C path would be ~30x slower than libjzdl)
 endif
-OJZDL_SRCS := src/hal_ivs_ojzdl.c src/ojzdl/ojzdl.c src/ojzdl/ojzdl_mxu2.c src/ojzdl/ojzdl_resize.c
-VIDEO_SRCS += $(OJZDL_SRCS) src/hal_ivs_yolo.c
-# -O2: the runtime's loops lose ~12 % at -Os on the T31 (measured)
-OJZDL_FLAGS := -D_POSIX_C_SOURCE=200809L -ffp-contract=off -O2 -DOJZDL_MXU2
+# hal_jzdl_* is a shim over the NN API (hal_ivs_ojzdl.c); the video archive
+# keeps everything it needs, so rvd links as before
+OJZDL_SRCS := src/hal_ivs_ojzdl.c src/hal_nn_ojzdl.c src/ojzdl/ojzdl.c src/ojzdl/ojzdl_mxu2.c src/ojzdl/ojzdl_resize.c
+VIDEO_SRCS += $(OJZDL_SRCS) src/hal_nn.c src/hal_ivs_yolo.c
+OJZDL_FLAGS := $(OJZDL_BASE_FLAGS) -DOJZDL_MXU2
 $(OJZDL_SRCS:.c=.o): CFLAGS += $(OJZDL_FLAGS)
+src/hal_nn.o: CFLAGS += -DHAL_NN_OJZDL
 endif
 
 CXX_SRCS :=
@@ -189,12 +195,25 @@ VIDEO_SRCS += src/hal_ivs_yolo.c
 CXXFLAGS := $(filter-out -std=c11,$(CFLAGS)) -std=c++14 -Wno-missing-field-initializers -isystem $(URANUS_INCLUDE) -fno-exceptions -fno-rtti
 endif
 
+# NN: libraptor_hal_nn.a, the tensor API (include/raptor_hal_nn.h) with its
+# pre- and post-processing. No vendor SDK: any process links it. Backends:
+# ojzdl (OJZDL=1). hal_log.c is the log hook, also in the other archives: an
+# archive member is pulled only for an undefined symbol, so a process that
+# links several archives gets one copy.
+NN_SRCS := src/hal_nn.c src/hal_ivs_yolo.c src/ojzdl/ojzdl_resize.c src/hal_log.c
+ifeq ($(OJZDL),1)
+NN_SRCS += src/hal_nn_ojzdl.c src/ojzdl/ojzdl.c src/ojzdl/ojzdl_mxu2.c
+else
+src/ojzdl/ojzdl_resize.o: CFLAGS += $(OJZDL_BASE_FLAGS)
+endif
+
 # Novatek: one self-contained backend in both archives, no IMP sources.
 ifeq ($(NOVATEK),1)
 CORE_SRCS  := src/hal_novatek.c
 VIDEO_SRCS :=
 AUDIO_SRCS :=
 CXX_SRCS   :=
+NN_SRCS    :=
 endif
 
 # SigmaStar Infinity6C (MI 3.0): the backend in src/infinity6c, no IMP sources.
@@ -208,11 +227,13 @@ VIDEO_SRCS := src/infinity6c/hal_framesource.c \
               src/hal_gpio.c
 AUDIO_SRCS := src/infinity6c/hal_audio.c
 CXX_SRCS   :=
+NN_SRCS    :=
 endif
 
 CORE_OBJS  := $(CORE_SRCS:.c=.o)
 VIDEO_OBJS := $(VIDEO_SRCS:.c=.o) $(CXX_SRCS:.cpp=.o)
 AUDIO_OBJS := $(AUDIO_SRCS:.c=.o)
+NN_OBJS    := $(sort $(NN_SRCS:.c=.o))
 
 ifeq ($(NOVATEK),1)
 COMMON_VIDEO_OBJ :=
@@ -226,16 +247,17 @@ COMMON_AUDIO_OBJ := src/hal_common_audio.o
 endif
 
 ALL_OBJS := $(COMMON_VIDEO_OBJ) $(COMMON_AUDIO_OBJ) \
-            $(CORE_OBJS) $(VIDEO_OBJS) $(AUDIO_OBJS)
+            $(CORE_OBJS) $(VIDEO_OBJS) $(AUDIO_OBJS) $(NN_OBJS)
 DEPS := $(ALL_OBJS:.o=.d)
 
-# Output — two archives, one per module set
+# Output — one archive per module set
 LIB_VIDEO := libraptor_hal_video.a
 LIB_AUDIO := libraptor_hal_audio.a
+LIB_NN    := $(if $(NN_OBJS),libraptor_hal_nn.a)
 
 .PHONY: all clean info
 
-all: $(LIB_VIDEO) $(LIB_AUDIO)
+all: $(LIB_VIDEO) $(LIB_AUDIO) $(LIB_NN)
 
 # Compile hal_common.c twice with different module defines
 src/hal_common_video.o: src/hal_common.c
@@ -275,6 +297,11 @@ $(LIB_AUDIO): $(COMMON_AUDIO_OBJ) $(CORE_OBJS) $(AUDIO_OBJS)
 	$(Q)$(AR) rcs $@ $^
 	$(Q)$(RANLIB) $@
 
+libraptor_hal_nn.a: $(NN_OBJS)
+	@echo "  AR      $@"
+	$(Q)$(AR) rcs $@ $^
+	$(Q)$(RANLIB) $@
+
 %.o: %.c
 	@echo "  CC      $<"
 	$(Q)$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
@@ -286,7 +313,7 @@ $(LIB_AUDIO): $(COMMON_AUDIO_OBJ) $(CORE_OBJS) $(AUDIO_OBJS)
 clean:
 	@echo "  CLEAN"
 	$(Q)rm -f $(ALL_OBJS) $(DEPS) src/hal_v4l2.o src/hal_v4l2.d src/hal_novatek.o src/hal_novatek.d \
-		$(LIB_VIDEO) $(LIB_AUDIO)
+		$(LIB_VIDEO) $(LIB_AUDIO) libraptor_hal_nn.a
 	$(Q)rm -f src/infinity6c/*.o src/infinity6c/*.d src/infinity6c/.mi3-abi-checked
 
 info:
