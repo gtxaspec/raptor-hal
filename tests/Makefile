@@ -30,11 +30,17 @@ tests_rc_%: test_rc.c rc_main.c ../src/hal_rc.c ../src/hal_rc.h ../src/hal_log.h
 		-I$(INGENIC_HEADERS)/$*/$(word 2,$(subst :, ,$(filter $*:%,$(RC_FAMILIES))))/imp \
 		-o $@ test_rc.c rc_main.c ../src/hal_rc.c $(LDFLAGS)
 
-test: tests $(RC_BINS)
+# The Uranus backend's core-0 pin (C++, no SDK)
+CXX ?= g++
+test_nna_pin: test_nna_pin.cpp ../src/hal_ivs_nna_pin.h
+	$(CXX) -std=c++11 -Wall -Wextra -Werror -g -fsanitize=$(SAN) -I../src $< -o $@
+
+test: tests $(RC_BINS) test_nna_pin
 	./tests
 	for t in $(RC_BINS); do ./$$t || exit 1; done
+	./test_nna_pin
 
 clean:
-	rm -f tests tests_rc_*
+	rm -f tests tests_rc_* test_nna_pin
 
 .PHONY: test clean
