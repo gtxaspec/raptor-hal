@@ -15,7 +15,9 @@
 #include <string.h>
 
 #include "greatest.h"
+#include "log_capture.h"
 #include "ojzdl/ojzdl.h"
+#include "raptor_hal_nn.h"
 
 #define DIR "ojzdl/"
 
@@ -115,9 +117,68 @@ TEST truncated_model_is_refused(void)
     PASS();
 }
 
+/* The same model through the NN API (hal_nn_*, ojzdl backend): one RGB
+ * input, one F32 output per head of the pack, each head's bytes equal to
+ * libjzdl's (the reference holds the pack after a 12-byte header) */
+TEST nn_api_heads_are_libjzdl_bytes(void)
+{
+    size_t rlen = 0, ilen = 0;
+    uint8_t *ref = slurp(DIR "tiny.ref.f32", &rlen);
+    uint8_t *rgb = slurp(DIR "tiny.rgb", &ilen);
+    rss_nn_tensor_t in, t[8];
+    const void *x[1], *out[8];
+    rss_nn_t *nn = hal_nn_load(DIR "tiny.bin");
+
+    ASSERT(ref && rgb && rlen > 12);
+    ASSERT(nn != NULL);
+    ASSERT_STR_EQ("ojzdl", hal_nn_backend(nn));
+    ASSERT_EQ(1, hal_nn_inputs(nn, &in, 1));
+    ASSERT_EQ(RSS_NN_U8, in.dtype);
+    ASSERT_EQ(ilen, in.bytes);
+    ASSERT_EQ(3, in.dims[2]);
+
+    const float *p = (const float *)(ref + 12);
+    size_t n = (rlen - 12) / sizeof(float), at = 0, t0;
+    int nout = hal_nn_outputs(nn, t, 8), nh = (int)p[n - 1];
+
+    ASSERT_EQ(nh, nout);
+    t0 = n - 1 - 3 * (size_t)nh;
+    for (int r = 0; r < 2; r++) { /* twice: nothing left behind by a run */
+        x[0] = rgb;
+        ASSERT_EQ(RSS_OK, hal_nn_run(nn, x, out));
+        at = 0;
+        for (int k = 0; k < nout; k++) {
+            ASSERT_EQ(RSS_NN_F32, t[k].dtype);
+            ASSERT_EQ((int)p[t0 + 3 * k], t[k].dims[0]);
+            ASSERT_EQ((int)p[t0 + 3 * k + 1], t[k].dims[1]);
+            ASSERT_EQ((int)p[t0 + 3 * k + 2], t[k].dims[2]);
+            ASSERT_MEM_EQ(&p[at], out[k], t[k].bytes); /* &p[at]: the macro casts its argument */
+            at += t[k].bytes / sizeof(float);
+        }
+        ASSERT_EQ(t0, at);
+    }
+    x[0] = NULL;
+    ASSERT_EQ(RSS_ERR_INVAL, hal_nn_run(nn, x, out));
+    hal_nn_free(nn);
+    free(ref);
+    free(rgb);
+    PASS();
+}
+
+TEST nn_api_refuses_a_file_that_is_not_a_model(void)
+{
+    log_capture_reset();
+    ASSERT_EQ(NULL, hal_nn_load(DIR "tiny.rgb"));
+    ASSERT(logged.errors >= 1);
+    ASSERT_EQ(NULL, hal_nn_load(DIR "no-such-file.bin"));
+    PASS();
+}
+
 SUITE(ojzdl_suite)
 {
     RUN_TEST(tiny_model_output_is_bit_identical_to_libjzdl);
     RUN_TEST(requant_shift_out_of_range_is_refused);
     RUN_TEST(truncated_model_is_refused);
+    RUN_TEST(nn_api_heads_are_libjzdl_bytes);
+    RUN_TEST(nn_api_refuses_a_file_that_is_not_a_model);
 }

@@ -275,6 +275,13 @@ void hal_yolo_begin(hal_yolo_t *y)
     y->ncand = 0;
 }
 
+bool hal_yolo_head_ok(const hal_yolo_t *y, int gh, int gw, int c)
+{
+    hal_yolo_head_t h;
+
+    return head_setup(y, &h, gh, gw, c) == 0;
+}
+
 int hal_yolo_decode_head(hal_yolo_t *y, const float *p, int gh, int gw, int c)
 {
     hal_yolo_head_t h;
