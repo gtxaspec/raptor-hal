@@ -156,9 +156,9 @@ endif
 ifneq ($(PLATFORM),T31)
 $(error OJZDL=1 is for the T31 (MXU2 kernels); on $(PLATFORM) the C path would be ~30x slower than libjzdl)
 endif
-# hal_jzdl_* is a shim over the NN API (hal_ivs_ojzdl.c); the video archive
+# hal_jzdl_* is a shim over the NN API (hal_ivs_nn.c); the video archive
 # keeps everything it needs, so rvd links as before
-OJZDL_SRCS := src/hal_ivs_ojzdl.c src/hal_nn_ojzdl.c src/ojzdl/ojzdl.c src/ojzdl/ojzdl_mxu2.c src/ojzdl/ojzdl_resize.c
+OJZDL_SRCS := src/hal_ivs_nn.c src/hal_nn_ojzdl.c src/ojzdl/ojzdl.c src/ojzdl/ojzdl_mxu2.c src/ojzdl/ojzdl_resize.c
 VIDEO_SRCS += $(OJZDL_SRCS) src/hal_nn.c src/hal_ivs_yolo.c
 OJZDL_FLAGS := $(OJZDL_BASE_FLAGS) -DOJZDL_MXU2
 $(OJZDL_SRCS:.c=.o): CFLAGS += $(OJZDL_FLAGS)
@@ -176,12 +176,14 @@ endif
 ifneq ($(JZDL_INCLUDE)$(OJZDL)$(URANUS_INCLUDE),)
 $(error ONNA=1, OJZDL=1, URANUS_INCLUDE and JZDL_INCLUDE are mutually exclusive)
 endif
-ONNA_SRCS := src/hal_ivs_onna.c src/onna/onnaq.c src/onna/nnaeng.c src/onna/nnacpu.c \
-             src/onna/be_mxu3.c src/ojzdl/ojzdl_resize.c
-VIDEO_SRCS += $(ONNA_SRCS) src/hal_ivs_yolo.c
+# hal_jzdl_* is the same shim over the NN API (hal_ivs_nn.c), here on the onna backend
+ONNA_SRCS := src/hal_ivs_nn.c src/hal_nn_onna.c src/onna/onnaq.c src/onna/nnaeng.c \
+             src/onna/nnacpu.c src/onna/be_mxu3.c src/ojzdl/ojzdl_resize.c
+VIDEO_SRCS += $(ONNA_SRCS) src/hal_nn.c src/hal_ivs_yolo.c
 # -Isrc: src/onna/be_mxu3.c pins isp_fw_process through src/hal_ivs_nna_pin.h (shared with #21)
 ONNA_FLAGS := -D_POSIX_C_SOURCE=200809L -ffp-contract=off -O2 -DONNA_MXU3 -DOJZDL_MXU3 -Isrc
 $(ONNA_SRCS:.c=.o): CFLAGS += $(ONNA_FLAGS)
+src/hal_nn.o: CFLAGS += -DHAL_NN_ONNA
 endif
 
 CXX_SRCS :=
@@ -208,12 +210,14 @@ endif
 
 # NN: libraptor_hal_nn.a, the tensor API (include/raptor_hal_nn.h) with its
 # pre- and post-processing. No vendor SDK: any process links it. Backends:
-# ojzdl (OJZDL=1). hal_log.c is the log hook, also in the other archives: an
+# ojzdl (OJZDL=1, T31), onna (ONNA=1, T41). hal_log.c is the log hook, also in the other archives: an
 # archive member is pulled only for an undefined symbol, so a process that
 # links several archives gets one copy.
 NN_SRCS := src/hal_nn.c src/hal_ivs_yolo.c src/ojzdl/ojzdl_resize.c src/hal_log.c
 ifeq ($(OJZDL),1)
 NN_SRCS += src/hal_nn_ojzdl.c src/ojzdl/ojzdl.c src/ojzdl/ojzdl_mxu2.c
+else ifeq ($(ONNA),1)
+NN_SRCS += src/hal_nn_onna.c src/onna/onnaq.c src/onna/nnaeng.c src/onna/nnacpu.c src/onna/be_mxu3.c
 else
 src/ojzdl/ojzdl_resize.o: CFLAGS += $(OJZDL_BASE_FLAGS)
 endif
