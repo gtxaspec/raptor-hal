@@ -607,8 +607,9 @@ int hal_isp_get_exposure(void *ctx, rss_exposure_t *exposure)
 /* ================================================================
  * SINTER (2D denoising) STRENGTH
  *
- * Only on T20-T31.  T32/T40/T41 manage denoising via SetModule_Ratio.
- * Signature: SetSinterStrength(uint32_t ratio)
+ * T20-T31: SetSinterStrength(uint32_t ratio).
+ * Gen3 (T32/T33/T40/T41): SINTER ratio slot via SetModule_Ratio
+ * (128 = neutral, >128 stronger, <128 weaker).
  * ================================================================ */
 
 int hal_isp_set_sinter_strength(void *ctx, int val)
@@ -619,7 +620,14 @@ int hal_isp_set_sinter_strength(void *ctx, int val)
     if (!g_hal_caps.has_sinter)
         return RSS_ERR_NOTSUP;
 
-#if defined(PLATFORM_T20) || defined(PLATFORM_T21) || defined(PLATFORM_T23) ||                     \
+#if defined(HAL_HYBRID_SDK) || defined(PLATFORM_T40) || defined(PLATFORM_T41)
+    /* Gen3: strength maps to the SINTER ratio slot (128 = neutral) */
+    IMPISPModuleRatioAttr ratio;
+    memset(&ratio, 0, sizeof(ratio));
+    ratio.ratio_attr[IMP_ISP_MODULE_SINTER].en = IMPISP_TUNING_OPS_MODE_ENABLE;
+    ratio.ratio_attr[IMP_ISP_MODULE_SINTER].ratio = v;
+    return IMP_ISP_Tuning_SetModule_Ratio(IMPVI_MAIN, &ratio);
+#elif defined(PLATFORM_T20) || defined(PLATFORM_T21) || defined(PLATFORM_T23) ||                     \
     defined(PLATFORM_T30) || defined(PLATFORM_T31)
     return IMP_ISP_Tuning_SetSinterStrength((uint32_t)v);
 #else
@@ -631,8 +639,9 @@ int hal_isp_set_sinter_strength(void *ctx, int val)
 /* ================================================================
  * TEMPER (3D denoising) STRENGTH
  *
- * Only on T20-T31.  T32/T40/T41 manage denoising via SetModule_Ratio.
- * Signature: SetTemperStrength(uint32_t ratio)
+ * T20-T31: SetTemperStrength(uint32_t ratio).
+ * Gen3 (T32/T33/T40/T41): TEMPER ratio slot via SetModule_Ratio
+ * (128 = neutral, >128 stronger, <128 weaker).
  * ================================================================ */
 
 int hal_isp_set_temper_strength(void *ctx, int val)
@@ -643,7 +652,14 @@ int hal_isp_set_temper_strength(void *ctx, int val)
     if (!g_hal_caps.has_temper)
         return RSS_ERR_NOTSUP;
 
-#if defined(PLATFORM_T20) || defined(PLATFORM_T21) || defined(PLATFORM_T23) ||                     \
+#if defined(HAL_HYBRID_SDK) || defined(PLATFORM_T40) || defined(PLATFORM_T41)
+    /* Gen3: strength maps to the TEMPER ratio slot (128 = neutral) */
+    IMPISPModuleRatioAttr ratio;
+    memset(&ratio, 0, sizeof(ratio));
+    ratio.ratio_attr[IMP_ISP_MODULE_TEMPER].en = IMPISP_TUNING_OPS_MODE_ENABLE;
+    ratio.ratio_attr[IMP_ISP_MODULE_TEMPER].ratio = v;
+    return IMP_ISP_Tuning_SetModule_Ratio(IMPVI_MAIN, &ratio);
+#elif defined(PLATFORM_T20) || defined(PLATFORM_T21) || defined(PLATFORM_T23) ||                     \
     defined(PLATFORM_T30) || defined(PLATFORM_T31)
     return IMP_ISP_Tuning_SetTemperStrength((uint32_t)v);
 #else
@@ -1299,9 +1315,20 @@ int hal_isp_get_sinter_strength(void *ctx, uint8_t *val)
     if (!val)
         return RSS_ERR_INVAL;
 
-    /* No getter API available on any generation for sinter strength */
+#if defined(HAL_HYBRID_SDK) || defined(PLATFORM_T40) || defined(PLATFORM_T41)
+    /* Gen3: read back the SINTER ratio slot */
+    IMPISPModuleRatioAttr ratio;
+    memset(&ratio, 0, sizeof(ratio));
+    int ret = IMP_ISP_Tuning_GetModule_Ratio(IMPVI_MAIN, &ratio);
+    if (ret != 0)
+        return ret;
+    *val = ratio.ratio_attr[IMP_ISP_MODULE_SINTER].ratio;
+    return RSS_OK;
+#else
+    /* No getter API available on other generations for sinter strength */
     (void)val;
     return RSS_ERR_NOTSUP;
+#endif
 }
 
 int hal_isp_get_temper_strength(void *ctx, uint8_t *val)
@@ -1310,9 +1337,20 @@ int hal_isp_get_temper_strength(void *ctx, uint8_t *val)
     if (!val)
         return RSS_ERR_INVAL;
 
-    /* No getter API available on any generation for temper strength */
+#if defined(HAL_HYBRID_SDK) || defined(PLATFORM_T40) || defined(PLATFORM_T41)
+    /* Gen3: read back the TEMPER ratio slot */
+    IMPISPModuleRatioAttr ratio;
+    memset(&ratio, 0, sizeof(ratio));
+    int ret = IMP_ISP_Tuning_GetModule_Ratio(IMPVI_MAIN, &ratio);
+    if (ret != 0)
+        return ret;
+    *val = ratio.ratio_attr[IMP_ISP_MODULE_TEMPER].ratio;
+    return RSS_OK;
+#else
+    /* No getter API available on other generations for temper strength */
     (void)val;
     return RSS_ERR_NOTSUP;
+#endif
 }
 
 int hal_isp_get_defog_strength(void *ctx, uint8_t *val)
