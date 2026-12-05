@@ -29,9 +29,15 @@
 extern "C" {
 #endif
 
-#define HAL_YOLO_MAX_HEADS 3     /* strides 8, 16, 32 */
-#define HAL_YOLO_MAX_ANCHORS 3   /* per head */
-#define HAL_YOLO_MAX_CAND 256    /* candidates kept before NMS (the best ones) */
+#define HAL_YOLO_MAX_HEADS 3   /* strides 8, 16, 32 */
+#define HAL_YOLO_MAX_ANCHORS 3 /* per head */
+/* candidates kept before NMS (the best ones). Low thresholds can pass far
+ * more; a frame whose top HAL_YOLO_MAX_CAND are mostly NMS duplicates then
+ * ends with fewer boxes. Override for the whole build (it sizes hal_yolo_t),
+ * e.g. make EXTRA_CFLAGS=-DHAL_YOLO_MAX_CAND=8192 */
+#ifndef HAL_YOLO_MAX_CAND
+#define HAL_YOLO_MAX_CAND 256
+#endif
 #define HAL_YOLO_MAX_CLASSES 255 /* num_classes accepted from config */
 #define HAL_YOLO_MAX_ANCHOR 4096 /* anchor w/h, model input pixels */
 

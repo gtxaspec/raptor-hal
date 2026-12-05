@@ -100,6 +100,10 @@ ifeq ($(PERSONDET),1)
 CFLAGS  += -DPERSONDET
 endif
 
+# Extra compiler flags from the command line, e.g. EXTRA_CFLAGS=-DHAL_YOLO_MAX_CAND=8192
+EXTRA_CFLAGS ?=
+CFLAGS  += $(EXTRA_CFLAGS)
+
 # Verbose
 ifeq ($(V),1)
 Q :=
