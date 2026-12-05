@@ -61,6 +61,11 @@ const char *hal_nn_backend(const rss_nn_t *nn);
 int hal_nn_inputs(const rss_nn_t *nn, rss_nn_tensor_t *t, int max);
 int hal_nn_outputs(const rss_nn_t *nn, rss_nn_tensor_t *t, int max);
 
+/* The anchors the model itself names for its heads at this stride (3 w, h
+ * pairs, input pixels), e.g. onna's graph; RSS_OK if it names them, else
+ * RSS_ERR (the caller's or YOLOv5's then apply). */
+int hal_nn_anchors(const rss_nn_t *nn, int stride, float wh[6]);
+
 /* Run once. in[i]: input i's bytes. On RSS_OK, out[i] points at output i,
  * owned by the model and valid until the next hal_nn_run or hal_nn_free. */
 int hal_nn_run(rss_nn_t *nn, const void *const *in, const void **out);
