@@ -21,8 +21,10 @@
 #ifndef HAL_IVS_YOLO_H
 #define HAL_IVS_YOLO_H
 
-#include "hal_internal.h"
+/* no vendor SDK: this is part of libraptor_hal_nn, which any process links */
+#include "hal_log.h"
 
+#include <stdbool.h>
 #include <stddef.h>
 
 #ifdef __cplusplus
@@ -89,6 +91,8 @@ int hal_yolo_run(hal_yolo_t *y, const float *out, size_t n, int frame_w, int fra
  * finish() runs NMS and returns the number of boxes kept, best first, in
  * y->cand[] in model input pixels. */
 void hal_yolo_begin(hal_yolo_t *y);
+/* whether decode_head() would take a gh x gw x c head (no decoding) */
+bool hal_yolo_head_ok(const hal_yolo_t *y, int gh, int gw, int c);
 int hal_yolo_decode_head(hal_yolo_t *y, const float *p, int gh, int gw, int c);
 int hal_yolo_finish(hal_yolo_t *y);
 
