@@ -811,11 +811,13 @@ static int tune_set_awb_rgb_coefft(void *ctx, uint16_t r, uint16_t g, uint16_t b
     return ret;
 }
 
-/* Replay what a switch reloaded; the setter reports whether it took */
-static int tune_running_mode(void *ctx, int sensor, rss_isp_mode_t mode)
+/* Replay what a switch reloaded; the setter reports whether it took.
+ * per_sensor: the _n op, whose sensor 0 is a T23 multi-camera build's
+ * MultiCamera API too, for the switch and for the frame waits alike. */
+static int tune_running_mode(void *ctx, int sensor, bool per_sensor, rss_isp_mode_t mode)
 {
-    int ret = sensor ? hal_isp_set_running_mode_n(ctx, sensor, mode)
-                     : hal_isp_set_running_mode(ctx, mode);
+    int ret = per_sensor ? hal_isp_set_running_mode_n(ctx, sensor, mode)
+                         : hal_isp_set_running_mode(ctx, mode);
     if (ret != RSS_OK)
         return ret;
     hal_tune_t *t = tune_of(ctx, sensor);
@@ -825,8 +827,16 @@ static int tune_running_mode(void *ctx, int sensor, rss_isp_mode_t mode)
      * after the switch is overwritten (T31 silicon, 20 switches each: no
      * wait lost all 20, one frame kept all 20; two for margin). T41
      * copies in the call itself; T32+ has no WaitFrame. */
-    for (int i = 0; i < TUNE_SETTLE_FRAMES; i++)
-        if (hal_isp_wait_frame(ctx, 500) == RSS_ERR_NOTSUP)
+    /* A T23 multi-camera build gets no frame from either wait, single or
+     * MultiCamera: each fails after 5 s on the caller's control thread
+     * (dual os02n10), and its switch and replay hold without them. A
+     * failed wait elsewhere is not retried. */
+    bool wait = true;
+#if defined(HAL_T23_MULTICAM)
+    wait = !per_sensor;
+#endif
+    for (int i = 0; wait && i < TUNE_SETTLE_FRAMES; i++)
+        if (hal_isp_wait_frame(ctx, 500) != RSS_OK)
             break;
     hal_tune_replay_switch(t, &g_tune_ops, ctx, sensor, mode);
     return RSS_OK;
@@ -834,12 +844,12 @@ static int tune_running_mode(void *ctx, int sensor, rss_isp_mode_t mode)
 
 static int tune_set_running_mode(void *ctx, rss_isp_mode_t mode)
 {
-    return tune_running_mode(ctx, 0, mode);
+    return tune_running_mode(ctx, 0, false, mode);
 }
 
 static int tune_set_running_mode_n(void *ctx, int sensor, rss_isp_mode_t mode)
 {
-    return tune_running_mode(ctx, sensor, mode);
+    return tune_running_mode(ctx, sensor, true, mode);
 }
 #endif /* HAL_MODULE_VIDEO */
 
