@@ -26,8 +26,10 @@ struct rss_nn {
 
 typedef struct hal_nn_backend {
     const char *name;
-    /* RSS_OK: the model is this backend's, nn->ctx and the tensors are set.
-     * RSS_ERR: not loaded; the backend logged why. */
+    /* nn arrives zeroed. RSS_OK: the model is this backend's, nn->ctx and
+     * the tensors are set. RSS_ERR: not loaded; the backend freed what it
+     * allocated and logged why. Whatever it left in nn is cleared before
+     * the next backend tries. */
     int (*load)(struct rss_nn *nn, const char *path);
     /* out[i] -> output i, owned by ctx until the next run or free */
     int (*run)(void *ctx, const void *const *in, const void **out);
