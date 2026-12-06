@@ -66,6 +66,15 @@ int hal_nn_outputs(const rss_nn_t *nn, rss_nn_tensor_t *t, int max);
  * RSS_ERR (the caller's or YOLOv5's then apply). */
 int hal_nn_anchors(const rss_nn_t *nn, int stride, float wh[6]);
 
+/* The ISP may have restarted (its owner, e.g. rvd, restarted): re-apply what
+ * the backend needs around it. onna on the T41 runs NN work on core 0 and
+ * keeps the ISP firmware thread (isp_fw_process) there too: NN work next to
+ * the ISP firmware's MXU3 code on core 1 can deadlock both cores (watchdog
+ * reset), and an ISP restart starts a new, unpinned isp_fw_process. Cheap (a
+ * /proc scan): call it whenever the frame source (re)appears and every few
+ * seconds. A no-op for backends that need nothing. */
+void hal_nn_isp_check(rss_nn_t *nn);
+
 /* Run once. in[i]: input i's bytes. On RSS_OK, out[i] points at output i,
  * owned by the model and valid until the next hal_nn_run or hal_nn_free. */
 int hal_nn_run(rss_nn_t *nn, const void *const *in, const void **out);
