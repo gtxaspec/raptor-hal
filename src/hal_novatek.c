@@ -793,6 +793,22 @@ static int set_rc(nvt_chn_t *c, rss_rc_mode_t mode, uint32_t bitrate)
     return RSS_OK;
 }
 
+/* Stock enables AQ on every H.26x path with these values. */
+static void set_aq(nvt_chn_t *c)
+{
+    HD_H26XENC_AQ aq = {0};
+
+    if (hd_videoenc_get(c->enc, HD_VIDEOENC_PARAM_OUT_AQ, &aq) != HD_OK)
+        return;
+    aq.enable = 1;
+    aq.i_str = 3;
+    aq.p_str = 3;
+    aq.max_delta_qp = 8;
+    aq.min_delta_qp = -8;
+    if (hd_videoenc_set(c->enc, HD_VIDEOENC_PARAM_OUT_AQ, &aq) != HD_OK)
+        LOG_WARN("AQ not applied");
+}
+
 static int set_enc_out(nvt_chn_t *c)
 {
     HD_VIDEOENC_OUT out = {0};
@@ -820,8 +836,10 @@ static int set_enc_out(nvt_chn_t *c)
     out.h26x.gop_num = c->cfg.gop_length ? c->cfg.gop_length : 2 * c->cfg.fps_num;
     out.h26x.svc_layer = HD_SVC_DISABLE;
     out.h26x.source_output = c->snap_out;
-    return hd_videoenc_set(c->enc, HD_VIDEOENC_PARAM_OUT_ENC_PARAM, &out) == HD_OK ? RSS_OK
-                                                                                   : RSS_ERR_INVAL;
+    if (hd_videoenc_set(c->enc, HD_VIDEOENC_PARAM_OUT_ENC_PARAM, &out) != HD_OK)
+        return RSS_ERR_INVAL;
+    set_aq(c);
+    return RSS_OK;
 }
 
 static int snap_create(rss_hal_ctx_t *ctx, int chn, nvt_chn_t *c)
