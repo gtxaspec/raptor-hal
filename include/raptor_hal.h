@@ -48,6 +48,9 @@ typedef enum {
     RSS_CODEC_H265 = 1,
     RSS_CODEC_JPEG = 2,
     RSS_CODEC_MJPEG = 3,
+    /* not an encoder codec: raw frames on a ring, NV12 packed (stride = width,
+       w * h * 3 / 2 bytes), e.g. rvd's frames for an NN daemon */
+    RSS_CODEC_NV12 = 4,
 } rss_codec_t;
 
 /* Rate control mode */
