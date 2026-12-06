@@ -268,16 +268,19 @@ src/hal_common_audio.o: src/hal_common.c
 
 $(LIB_VIDEO): $(COMMON_VIDEO_OBJ) $(CORE_OBJS) $(VIDEO_OBJS)
 	@echo "  AR      $@"
+	$(Q)rm -f $@
 	$(Q)$(AR) rcs $@ $^
 	$(Q)$(RANLIB) $@
 
 $(LIB_AUDIO): $(COMMON_AUDIO_OBJ) $(CORE_OBJS) $(AUDIO_OBJS)
 	@echo "  AR      $@"
+	$(Q)rm -f $@
 	$(Q)$(AR) rcs $@ $^
 	$(Q)$(RANLIB) $@
 
 libraptor_hal_nn.a: $(NN_OBJS)
 	@echo "  AR      $@"
+	$(Q)rm -f $@
 	$(Q)$(AR) rcs $@ $^
 	$(Q)$(RANLIB) $@
 
