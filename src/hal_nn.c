@@ -50,6 +50,9 @@ rss_nn_t *hal_nn_load(const char *path)
     if (!nn)
         return NULL;
     for (int i = 0; backends[i]; i++) {
+        /* a backend that failed half-way may have set nin, in[], ...:
+         * each one starts from a clean rss_nn_t */
+        memset(nn, 0, sizeof(*nn));
         if (backends[i]->load(nn, path) != RSS_OK)
             continue;
         if (nn->nin < 1 || nn->nin > HAL_NN_MAX_IO || nn->nout < 1 || nn->nout > HAL_NN_MAX_IO) {
