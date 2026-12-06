@@ -107,6 +107,12 @@ int hal_nn_anchors(const rss_nn_t *nn, int stride, float wh[6])
     return nn->be->anchors ? nn->be->anchors(nn->ctx, stride, wh) : RSS_ERR;
 }
 
+void hal_nn_isp_check(rss_nn_t *nn)
+{
+    if (nn && nn->be->isp_check)
+        nn->be->isp_check(nn->ctx);
+}
+
 int hal_nn_run(rss_nn_t *nn, const void *const *in, const void **out)
 {
     if (!nn || !in || !out)

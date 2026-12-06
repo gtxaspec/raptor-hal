@@ -14,8 +14,10 @@
  * The NN instructions run only on core 0: onnaq_run pins its calling thread
  * to core 0 for good, and load pins the ISP firmware thread (isp_fw_process)
  * there too; without that, NN work on core 0 next to the ISP firmware's MXU3
- * code on core 1 can deadlock both cores (watchdog reset). The runtime keeps
- * one model per process: a second load is refused while one is loaded.
+ * code on core 1 can deadlock both cores (watchdog reset). An ISP restart (its
+ * owner restarted) starts a new, unpinned isp_fw_process: hal_nn_isp_check
+ * pins it again. The runtime keeps one model per process: a second load is
+ * refused while one is loaded.
  *
  * Copyright (C) 2026 Thingino Project
  * SPDX-License-Identifier: MIT
@@ -24,6 +26,9 @@
 #define _GNU_SOURCE
 #include "hal_nn_internal.h"
 #include "onna/onnaq.h"
+#ifdef ONNA_MXU3
+#include "onna/be_mxu3.h"
+#endif
 
 #include <sched.h>
 #include <stdio.h>
@@ -151,6 +156,14 @@ static int be_run(void *ctx, const void *const *in, const void **out)
     return RSS_OK;
 }
 
+static void be_isp_check(void *ctx)
+{
+    (void)ctx;
+#ifdef ONNA_MXU3
+    nna_pin_isp_cpu0();
+#endif
+}
+
 static int be_anchors(void *ctx, int stride, float wh[6])
 {
     (void)ctx;
@@ -163,4 +176,5 @@ const hal_nn_backend_t hal_nn_onna = {
     .run = be_run,
     .free = be_free,
     .anchors = be_anchors,
+    .isp_check = be_isp_check,
 };

@@ -34,6 +34,8 @@ typedef struct hal_nn_backend {
     void (*free)(void *ctx);
     /* optional: anchors the model names for this stride, RSS_OK if it does */
     int (*anchors)(void *ctx, int stride, float wh[6]);
+    /* optional: re-apply what the backend needs around a (restarted) ISP */
+    void (*isp_check)(void *ctx);
 } hal_nn_backend_t;
 
 #ifdef HAL_NN_OJZDL
