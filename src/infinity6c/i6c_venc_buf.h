@@ -10,10 +10,13 @@
  * JPEG). The ring only has to hold the frames rvd has not fetched yet, and the
  * driver's own minimum on that unit was 6863 bytes (MinAllocSize).
  *
- * So the default is a quarter of that, with a floor that keeps a small stream's
- * ring at least as roomy as half a megabyte and never above the old size.
- * Fixed-QP H.26x keeps the old size: with no rate control there is no bound on
- * a frame. RSS_VENC_BUF_DIV picks the divisor (1 restores the old size, 2, 4);
+ * So the default for H.26x is a quarter of that, with a floor that keeps a small
+ * stream's ring at least as roomy as half a megabyte and never above the old
+ * size. Fixed-QP H.26x keeps the old size: with no rate control there is no
+ * bound on a frame. JPEG keeps it too: a JPEG's size follows its pixels and its
+ * quality, not a bitrate -- 506 kB for 1280x960 at quality 75 on
+ * a JL12D2, and a 2592x1944 snapshot did not fit a quarter (every frame
+ * dropped, IsrBufFullCnt). RSS_VENC_BUF_DIV picks the divisor (1 restores the old size, 2, 4);
  * a config that names buf_size wins over all of it.
  *
  * Pure, so tests/t_venc_buf_i6c.c can check it without a target.
@@ -36,18 +39,19 @@ static inline unsigned int i6c_venc_buf_div(const char *env)
 }
 
 /*
- * The buf_size for a channel: `requested` when the config names one, else
- * width x height / div, at least I6C_VENC_BUF_MIN and at most width x height.
+ * The buf_size for a channel: `requested` when the config names one; width x
+ * height when `keep` (JPEG, fixed-QP H.26x) or div is 1; else width x height /
+ * div, at least I6C_VENC_BUF_MIN and at most width x height.
  */
 static inline unsigned int i6c_venc_buf_size(unsigned int width, unsigned int height,
-                                             unsigned int requested, int fixqp, unsigned int div)
+                                             unsigned int requested, int keep, unsigned int div)
 {
     unsigned int px = width * height;
     unsigned int size;
 
     if (requested)
         return requested;
-    if (fixqp || div <= 1)
+    if (keep || div <= 1)
         return px;
 
     size = px / div;

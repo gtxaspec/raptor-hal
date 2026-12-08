@@ -75,15 +75,16 @@ static int i6c_enc_codec(rss_codec_t codec, mi3_venc_type_t *out)
  * max* and the plain dimensions are set to the same thing: the max pair sizes
  * the encoder's internal buffers and the plain pair is the picture, and a
  * channel that will not be resized wants them equal. buf_size is sized by
- * i6c_venc_buf_size (i6c_venc_buf.h): a quarter of a byte per pixel by default,
- * not the vendor's one byte, which held 4.81 MiB for a 2592x1944 main.
+ * i6c_venc_buf_size (i6c_venc_buf.h): for H.26x a quarter of a byte per pixel by
+ * default, not the vendor's one byte, which held 4.81 MiB for a 2592x1944 main;
+ * JPEG keeps the one byte.
  */
 static void i6c_enc_fill_attrib(mi3_venc_attr_t *attrib, const rss_video_config_t *cfg,
                                 mi3_venc_type_t codec)
 {
     unsigned int size =
         i6c_venc_buf_size(cfg->width, cfg->height, cfg->buf_size,
-                          codec != MI3_VENC_MODTYPE_JPEGE && cfg->rc_mode == RSS_RC_FIXQP,
+                          codec == MI3_VENC_MODTYPE_JPEGE || cfg->rc_mode == RSS_RC_FIXQP,
                           i6c_venc_buf_div(getenv("RSS_VENC_BUF_DIV")));
 
     memset(attrib, 0, sizeof(*attrib));
