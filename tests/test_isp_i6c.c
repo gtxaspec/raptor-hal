@@ -2080,6 +2080,51 @@ static void test_the_preset_override_is_reported(void)
           "but the override has to be said, since the picture will not say it");
     CHECK(i6c_iq_read(g_ctex, MI3_ISP_IQ_ENABLE_OFF, 4) == 1,
           "and it is reported, not corrected -- the conversion is the tuning's choice");
+
+    {
+        static const char *const knobs[] = {"brightness", "contrast", "saturation"};
+        rss_isp_knob_t caps;
+        size_t i;
+
+        for (i = 0; i < sizeof(knobs) / sizeof(knobs[0]); i++) {
+            memset(&caps, 0, sizeof(caps));
+            CHECK(hal_isp_get_knob_caps(c, knobs[i], &caps) == RSS_OK, "the caps still answer");
+            CHECK(caps.overridden, "and say the tuning overrides the knob");
+            CHECK(caps.min == 0 && caps.max == I6C_CT_KNOB_MAX,
+                  "with the range it would have, for a client to draw greyed out");
+        }
+    }
+}
+
+/*
+ * The other half: a tuning that leaves the preset off does not override the
+ * three knobs, and one that turns it on does.
+ */
+static void test_without_the_preset_the_knobs_are_not_overridden(void)
+{
+    rss_hal_ctx_t ctx;
+    infinity6c_state_t st;
+    rss_isp_knob_t caps;
+    void *c = &ctx;
+
+    reset(&st);
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.platform = &st;
+    st.isp_knobs_live = true;
+
+    CHECK(hal_isp_set_saturation(c, 80) == RSS_OK, "a write with the preset off");
+    memset(&caps, 0, sizeof(caps));
+    CHECK(hal_isp_get_knob_caps(c, "saturation", &caps) == RSS_OK, "saturation has caps");
+    CHECK(!caps.overridden, "and nothing overrides the knob");
+
+    reset(&st);
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.platform = &st;
+    st.isp_knobs_live = true;
+    i6c_iq_write(g_ctex, MI3_ISP_IQ_ENABLE_OFF, 4, 1);
+    CHECK(hal_isp_set_contrast(c, 60) == RSS_OK, "a write with the preset on");
+    CHECK(hal_isp_get_knob_caps(c, "contrast", &caps) == RSS_OK && caps.overridden,
+          "contrast is overridden");
 }
 
 /*
@@ -2212,6 +2257,7 @@ int main(void)
     test_a_composed_knob_queued_before_the_load_is_flushed();
     test_an_empty_transform_is_refused();
     test_the_preset_override_is_reported();
+    test_without_the_preset_the_knobs_are_not_overridden();
     test_saturation_is_published_with_the_other_two();
 
     if (failures) {

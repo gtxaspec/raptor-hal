@@ -1499,6 +1499,13 @@ static struct {
     bool usable;
 
     /*
+     * Whether the tuning enables ColorTransEX, the preset selector that takes
+     * the matrix out of the path (i6c_ct_check_ex). The knobs then change
+     * nothing, and the caps say so (overridden).
+     */
+    bool preset;
+
+    /*
      * The largest value each knob can take on this tuning, which is the
      * published maximum unless a row's own coefficients run out of field first.
      * Derived with the baseline rather than at each write, because it is a
@@ -1719,17 +1726,23 @@ static void i6c_ct_capture(const uint8_t *buf)
  *
  * Reported rather than corrected. Which conversion the ISP runs is the tuning
  * binary's decision, and switching a module off behind the tuner's back to make
- * raptor's knobs work is a bigger change than the knobs are worth.
+ * raptor's knobs work is a bigger change than the knobs are worth. Reported in
+ * the caps as well as the log: the three knobs publish overridden while the
+ * preset is on, so a client can show them as not applied instead of offering
+ * controls that do nothing.
  */
 static void i6c_ct_check_ex(infinity6c_state_t *st)
 {
     uint8_t buf[I6C_IQ_PAYLOAD_MAX];
 
+    g_ct.preset = false;
     if (i6c_iq_fetch(st, IQ_COLORTRANS_EX, buf) != RSS_OK)
         return;
 
     if (!i6c_iq_read(buf, MI3_ISP_IQ_ENABLE_OFF, 4))
         return;
+
+    g_ct.preset = true;
 
     HAL_LOG_WARN("isp: this tuning enables the colour transform preset (type %u), which "
                  "overrides the custom matrix -- brightness, contrast and saturation will read "
@@ -2622,7 +2635,9 @@ int hal_isp_get_knob_caps(void *ctx, const char *name, rss_isp_knob_t *caps)
      * of the five fields differ from a row's in what they can mean. has_auto is
      * true because auto is the tuning's own rendering and the composer writes
      * exactly that; enabled is whether the tuning left a transform there to
-     * scale, which is the one way these three can be unavailable.
+     * scale, which is the one way these three can be unavailable, and
+     * overridden whether a ColorTransEX preset has taken the matrix out of
+     * the path, which leaves them accepted and without effect.
      */
     if (i6c_knob_keys[i].idx < 0) {
         caps->min = 0;
@@ -2630,6 +2645,7 @@ int hal_isp_get_knob_caps(void *ctx, const char *name, rss_isp_knob_t *caps)
         caps->neutral = I6C_CT_KNOB_UNITY;
         caps->has_auto = true;
         caps->enabled = !g_ct.base_valid || g_ct.usable;
+        caps->overridden = g_ct.base_valid && g_ct.preset;
         return RSS_OK;
     }
 
@@ -2639,6 +2655,7 @@ int hal_isp_get_knob_caps(void *ctx, const char *name, rss_isp_knob_t *caps)
     caps->neutral = p->mi_unity;
     caps->has_auto = I6C_IQ_HAS_AUTO(p);
     caps->enabled = true;
+    caps->overridden = false;
 
     /*
      * Two of the five fields are properties of the loaded tuning rather than of
