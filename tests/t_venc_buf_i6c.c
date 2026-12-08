@@ -47,7 +47,7 @@ int main(void)
 
     /* The old size: a divisor of 1, fixed QP, or a size the config names. */
     CHECK_EQ(i6c_venc_buf_size(2592, 1944, 0, 0, 1), 5038848, "div 1");
-    CHECK_EQ(i6c_venc_buf_size(2592, 1944, 0, 1, 4), 5038848, "fixed QP");
+    CHECK_EQ(i6c_venc_buf_size(2592, 1944, 0, 1, 4), 5038848, "fixed QP or JPEG");
     CHECK_EQ(i6c_venc_buf_size(2592, 1944, 777777, 0, 4), 777777, "buf_size named");
     CHECK_EQ(i6c_venc_buf_size(2592, 1944, 777777, 1, 1), 777777, "buf_size beats fixed QP");
     CHECK_EQ(i6c_venc_buf_size(2592, 1944, 0, 0, 2), 2519424, "div 2");
