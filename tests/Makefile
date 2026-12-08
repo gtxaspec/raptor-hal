@@ -57,7 +57,7 @@ SIGMASTAR_HEADERS ?= ../sigmastar-mi-headers
 I6C_TEST_CFLAGS = -Wall -Wextra -std=c11 -D_GNU_SOURCE -g -fsanitize=$(SAN) -fno-sanitize-recover=all \
 	-DPLATFORM_INFINITY6C=1 -I../include -I../src \
 	-I../src/infinity6c -I$(SIGMASTAR_HEADERS)/infinity6c
-I6C_TESTS = test_isp_i6c test_enc_i6c test_fs_i6c
+I6C_TESTS = test_isp_i6c test_enc_i6c test_fs_i6c t_venc_rc_i6c
 # The test_* suites build the backend, so they link its MI loader too.
 $(I6C_TESTS): %: %.c $(wildcard ../src/infinity6c/*.c ../src/infinity6c/*.h ../include/*.h)
 	$(CC) $(I6C_TEST_CFLAGS) -o $@ $< \

@@ -142,6 +142,18 @@ typedef struct {
     int (*request_idr)(uint32_t dev, uint32_t chn, char instant);
     int (*get_jpeg_param)(uint32_t dev, uint32_t chn, mi3_venc_jpeg_param_t *param);
     int (*set_jpeg_param)(uint32_t dev, uint32_t chn, mi3_venc_jpeg_param_t *param);
+
+    /*
+     * The rate-control extras. Optional: a library without them still encodes,
+     * and only the op that needs one answers RSS_ERR_NOTSUP. The priority is
+     * passed by pointer on MI 3.0.
+     */
+    int (*set_rc_param)(uint32_t dev, uint32_t chn, mi3_venc_rc_param_t *param);
+    int (*get_rc_param)(uint32_t dev, uint32_t chn, mi3_venc_rc_param_t *param);
+    int (*set_superfrm)(uint32_t dev, uint32_t chn, mi3_venc_super_frame_cfg_t *cfg);
+    int (*get_superfrm)(uint32_t dev, uint32_t chn, mi3_venc_super_frame_cfg_t *cfg);
+    int (*set_rc_prio)(uint32_t dev, uint32_t chn, uint32_t *prio);
+    int (*get_rc_prio)(uint32_t dev, uint32_t chn, uint32_t *prio);
 } i6c_venc_api;
 
 /* Regions (libmi_rgn.so). The SoC id, always 0 on these parts, comes first. */

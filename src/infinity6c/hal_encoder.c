@@ -118,15 +118,19 @@ static void i6c_enc_fill_attrib(mi3_venc_attr_t *attrib, const rss_video_config_
  * The mode enum is per codec rather than shared, so an H.265 channel asking for
  * CBR is a different value from an H.264 one -- which is why this switches on
  * both.
+ *
+ * rcx is the channel's rate-control extras record (i6c_venc_rc.h): it splits
+ * the fixed-QP pair. Returns I6C_RC_F_* flags for the caller to report once.
  */
-static void i6c_enc_fill_rate(mi3_venc_rc_t *rate, const rss_video_config_t *cfg,
-                              mi3_venc_type_t codec)
+static unsigned i6c_enc_fill_rate(mi3_venc_rc_t *rate, const rss_video_config_t *cfg,
+                                  mi3_venc_type_t codec, const i6c_venc_rcx_t *rcx)
 {
     unsigned int fps_num = cfg->fps_num ? cfg->fps_num : 25;
     unsigned int fps_den = cfg->fps_den ? cfg->fps_den : 1;
     unsigned int gop = cfg->gop_length ? cfg->gop_length : fps_num / fps_den * 2;
     unsigned int bitrate = cfg->bitrate;
     rss_rc_mode_t mode = cfg->rc_mode;
+    unsigned flags = 0;
 
     memset(rate, 0, sizeof(*rate));
 
@@ -151,7 +155,7 @@ static void i6c_enc_fill_rate(mi3_venc_rc_t *rate, const rss_video_config_t *cfg
             rate->attr_mjpeg_cbr.src_frm_rate_num = fps_num;
             rate->attr_mjpeg_cbr.src_frm_rate_den = fps_den;
         }
-        return;
+        return 0;
     }
 
     /*
@@ -192,8 +196,13 @@ static void i6c_enc_fill_rate(mi3_venc_rc_t *rate, const rss_video_config_t *cfg
         rate->attr_h264_fix_qp.gop = gop;
         rate->attr_h264_fix_qp.src_frm_rate_num = fps_num;
         rate->attr_h264_fix_qp.src_frm_rate_den = fps_den;
-        rate->attr_h264_fix_qp.i_qp = cfg->init_qp > 0 ? (unsigned int)cfg->init_qp : 30;
-        rate->attr_h264_fix_qp.p_qp = cfg->init_qp > 0 ? (unsigned int)cfg->init_qp : 30;
+        /*
+         * i_qp and p_qp are the I-frame and the P-frame QP. With nothing asked
+         * both are init_qp, as they always were; enc-set qp and qp_ip_delta (or
+         * the config's ip_delta) split them. See i6c_rc_fixqp.
+         */
+        flags |= i6c_rc_fixqp(cfg->init_qp, rcx, cfg->ip_delta, &rate->attr_h264_fix_qp.i_qp,
+                              &rate->attr_h264_fix_qp.p_qp);
         break;
 
     case RSS_RC_VBR:
@@ -216,9 +225,13 @@ static void i6c_enc_fill_rate(mi3_venc_rc_t *rate, const rss_video_config_t *cfg
          * QP 20 because QP may never rise above it, which at 2560x1920 is far
          * more than the bitrate cap allows and shows up as drops downstream
          * rather than as an error here.
+         *
+         * That is also what an inverted pair from the config does, so
+         * i6c_rc_frame_bounds swaps one back and clamps both into MI's
+         * [12, 48]; the defaults, 20 and 48, are unchanged.
          */
-        rate->attr_h264_vbr.max_qp = cfg->max_qp >= 0 ? (unsigned int)cfg->max_qp : 48;
-        rate->attr_h264_vbr.min_qp = cfg->min_qp >= 0 ? (unsigned int)cfg->min_qp : 20;
+        flags |= i6c_rc_frame_bounds(cfg->min_qp, cfg->max_qp, &rate->attr_h264_vbr.min_qp,
+                                     &rate->attr_h264_vbr.max_qp);
         break;
 
     /*
@@ -236,8 +249,8 @@ static void i6c_enc_fill_rate(mi3_venc_rc_t *rate, const rss_video_config_t *cfg
         rate->attr_h264_avbr.src_frm_rate_den = fps_den;
         rate->attr_h264_avbr.max_bit_rate = cfg->max_bitrate ? cfg->max_bitrate : bitrate;
         /* Same pair, same way round: AVBR shares the VBR struct. */
-        rate->attr_h264_avbr.max_qp = cfg->max_qp >= 0 ? (unsigned int)cfg->max_qp : 48;
-        rate->attr_h264_avbr.min_qp = cfg->min_qp >= 0 ? (unsigned int)cfg->min_qp : 20;
+        flags |= i6c_rc_frame_bounds(cfg->min_qp, cfg->max_qp, &rate->attr_h264_avbr.min_qp,
+                                     &rate->attr_h264_avbr.max_qp);
         break;
 
     case RSS_RC_CBR:
@@ -250,8 +263,226 @@ static void i6c_enc_fill_rate(mi3_venc_rc_t *rate, const rss_video_config_t *cfg
         rate->attr_h264_cbr.src_frm_rate_den = fps_den;
         rate->attr_h264_cbr.bit_rate = bitrate;
         rate->attr_h264_cbr.fluctuate_level = 0;
+        /* CBR's frame bounds are not in the attribute: they go out through RcParam. */
         break;
     }
+
+    return flags;
+}
+
+/* ================================================================
+ * RATE-CONTROL EXTRAS
+ *
+ * The I-frame cap, the I-frame and per-frame QP bounds, the I/P QP
+ * delta and the super-frame handling: MI_VENC_SetRcParam,
+ * SetSuperFrameCfg and SetRcPriority, none of which the channel
+ * attribute carries. The layouts are in mi3_venc.h; the driver behaviour
+ * that shapes this code and the pure builders are in i6c_venc_rc.h.
+ * ================================================================ */
+
+_Static_assert(RSS_SUPERFRM_DISCARD == (int)MI3_VENC_SUPERFRM_DISCARD &&
+                   RSS_SUPERFRM_REENCODE == (int)MI3_VENC_SUPERFRM_REENCODE,
+               "raptor's super-frame modes are MI's numerically");
+
+/* Say each I6C_RC_F_* outcome once per channel; the record outlives a re-create. */
+static void i6c_enc_rc_note(infinity6c_state_t *st, int chn, unsigned flags)
+{
+    i6c_venc_rcx_t *x = &st->enc_rcx[chn];
+
+    if ((flags & I6C_RC_F_RANGE) && !x->warned_range) {
+        x->warned_range = true;
+        HAL_LOG_WARN("venc chn %d: a QP outside MI's [%d, %d] or an I/P QP delta outside [%d, %d] "
+                     "was clamped into range",
+                     chn, I6C_RC_QP_MIN, I6C_RC_QP_MAX, I6C_RC_DELTA_MIN, I6C_RC_DELTA_MAX);
+    }
+    if ((flags & I6C_RC_F_SWAP) && !x->warned_swap) {
+        x->warned_swap = true;
+        HAL_LOG_WARN("venc chn %d: min_qp is above max_qp in the config; the two were swapped "
+                     "rather than pinning QP to the ceiling",
+                     chn);
+    }
+    if ((flags & I6C_RC_F_NEST) && !x->warned_nest) {
+        x->warned_nest = true;
+        HAL_LOG_WARN("venc chn %d: the I-frame QP bounds were pulled inside the frame QP bounds, "
+                     "which VBR and AVBR require",
+                     chn);
+    }
+}
+
+/*
+ * An MI error code is 0xA0 | module | level | id; id 8 is NOT_SUPPORT. The
+ * driver answers that for a setting this part does not do (super-frame
+ * re-encode on the SSC377D), which raptor should hear as "not supported", not
+ * as an I/O fault.
+ */
+static int i6c_enc_mi_err(int mi)
+{
+    return ((unsigned int)mi & 0xff000000u) == 0xa0000000u && ((unsigned int)mi & 0xfffu) == 8u
+               ? RSS_ERR_NOTSUP
+               : RSS_ERR_IO;
+}
+
+/*
+ * i6c_enc_rate_now -- the rate half this channel's config produces, without
+ * writing it: the one place that knows the mode and the VBR/AVBR frame bounds,
+ * so the RcParam push and the ops read them from it rather than repeat it.
+ */
+static i6c_rc_arm i6c_enc_rate_now(infinity6c_state_t *st, int chn, int *attr_min, int *attr_max)
+{
+    infinity6c_venc_chn_t *enc = &st->enc[chn];
+    mi3_venc_type_t codec;
+    mi3_venc_rc_t rate;
+    i6c_rc_arm arm;
+
+    *attr_min = *attr_max = -1;
+    if (i6c_enc_codec(enc->codec, &codec) != RSS_OK || codec == MI3_VENC_MODTYPE_JPEGE)
+        return I6C_RC_ARM_NONE;
+
+    (void)i6c_enc_fill_rate(&rate, &enc->cfg, codec, &st->enc_rcx[chn]);
+    arm = i6c_rc_arm_of(rate.rc_mode);
+    if (arm == I6C_RC_ARM_VBR) {
+        *attr_min = (int)rate.attr_h264_vbr.min_qp;
+        *attr_max = (int)rate.attr_h264_vbr.max_qp;
+    } else if (arm == I6C_RC_ARM_AVBR) {
+        *attr_min = (int)rate.attr_h264_avbr.min_qp;
+        *attr_max = (int)rate.attr_h264_avbr.max_qp;
+    }
+
+    return arm;
+}
+
+static void i6c_enc_rc_log(int chn, i6c_rc_arm arm, const mi3_venc_rc_param_t *p)
+{
+    i6c_rc_fields f;
+
+    i6c_rc_decode(arm, p, &f);
+    if (arm == I6C_RC_ARM_CBR)
+        HAL_LOG_INFO("venc chn %d: RcParam %s: QP [%d, %d], I QP [%d, %d], I/P delta %d, "
+                     "I/P prop %d, max I %u, max P %u (applies with the next frame)",
+                     chn, i6c_rc_arm_name(arm), f.min_qp, f.max_qp, f.min_iqp, f.max_iqp,
+                     f.ip_delta, f.max_ip_prop, f.max_i_size, f.max_p_size);
+    else
+        HAL_LOG_INFO("venc chn %d: RcParam %s: I QP [%d, %d], I/P delta %d, change pos %d, "
+                     "I/P prop %d, max I %u, max P %u (applies with the next frame)",
+                     chn, i6c_rc_arm_name(arm), f.min_iqp, f.max_iqp, f.ip_delta, f.change_pos,
+                     f.max_ip_prop, f.max_i_size, f.max_p_size);
+}
+
+/*
+ * i6c_enc_push_rc -- send this channel's RcParam, if it has one to send.
+ *
+ * Nothing at all for a channel nobody configured, for MJPEG and for fixed QP
+ * (which has no arm: its I/P pair is in the channel attribute). Otherwise
+ * GetRcParam for the driver's live values, the record over them
+ * (i6c_rc_build), and SetRcParam. Get is synchronous; Set is deferred to the
+ * next frame and checks nothing, so its return proves only that the call
+ * arrived.
+ *
+ * Called at the end of every create and every rate reapply, and from each op.
+ * Whether a channel-attribute write resets RcParam is not known, and the mode
+ * may have changed which arm applies, so the push after a reapply is
+ * unconditional.
+ */
+static int i6c_enc_push_rc(infinity6c_state_t *st, int chn)
+{
+    infinity6c_venc_chn_t *enc = &st->enc[chn];
+    i6c_venc_rcx_t *x = &st->enc_rcx[chn];
+    mi3_venc_rc_param_t base, out;
+    i6c_rc_want want;
+    i6c_rc_arm arm;
+    int attr_min, attr_max;
+    int ret;
+
+    if (!enc->created)
+        return RSS_OK;
+
+    arm = i6c_enc_rate_now(st, chn, &attr_min, &attr_max);
+    if (!i6c_rc_want_of(x, arm, enc->cfg.min_qp, enc->cfg.max_qp, enc->cfg.ip_delta, attr_min,
+                        attr_max, &want))
+        return RSS_OK;
+
+    if (!st->venc.get_rc_param || !st->venc.set_rc_param) {
+        if (!x->warned_nosym) {
+            x->warned_nosym = true;
+            HAL_LOG_WARN("venc chn %d: this libmi_venc.so has no MI_VENC_Get/SetRcParam, so the "
+                         "QP bounds, the I/P delta and the frame-size cap are not applied",
+                         chn);
+        }
+        return RSS_ERR_NOTSUP;
+    }
+
+    memset(&base, 0, sizeof(base));
+    if ((ret = st->venc.get_rc_param(enc->device, (unsigned int)chn, &base)) != 0) {
+        HAL_LOG_ERR("MI_VENC_GetRcParam(chn %d) failed: %d", chn, ret);
+        return RSS_ERR_IO;
+    }
+
+    i6c_enc_rc_note(st, chn, i6c_rc_build(arm, &base, &want, &out));
+
+    if ((ret = st->venc.set_rc_param(enc->device, (unsigned int)chn, &out)) != 0) {
+        HAL_LOG_ERR("MI_VENC_SetRcParam(chn %d) failed: %#x", chn, (unsigned int)ret);
+        return i6c_enc_mi_err(ret);
+    }
+
+    i6c_enc_rc_log(chn, arm, &out);
+    return RSS_OK;
+}
+
+/*
+ * i6c_enc_push_superfrm -- the super-frame config and its RC priority, as last
+ * asked. The config first: the driver may refuse it (re-encode is
+ * NOT_SUPPORT on the SSC377D), and a priority already changed would then be
+ * left behind for a mode that never took.
+ */
+static int i6c_enc_push_superfrm(infinity6c_state_t *st, int chn)
+{
+    infinity6c_venc_chn_t *enc = &st->enc[chn];
+    i6c_venc_rcx_t *x = &st->enc_rcx[chn];
+    mi3_venc_super_frame_cfg_t sf;
+    uint32_t prio;
+    int ret;
+
+    if (!enc->created || !x->superfrm_set || enc->device == MI3_VENC_DEV_JPEG)
+        return RSS_OK;
+
+    if (!st->venc.set_superfrm || !st->venc.set_rc_prio) {
+        if (!x->warned_nosym) {
+            x->warned_nosym = true;
+            HAL_LOG_WARN("venc chn %d: this libmi_venc.so has no MI_VENC_SetSuperFrameCfg or "
+                         "SetRcPriority, so the super-frame setting is not applied",
+                         chn);
+        }
+        return RSS_ERR_NOTSUP;
+    }
+
+    sf = x->superfrm;
+    if ((ret = st->venc.set_superfrm(enc->device, (unsigned int)chn, &sf)) != 0) {
+        HAL_LOG_ERR("MI_VENC_SetSuperFrameCfg(chn %d, mode %u) failed: %#x", chn, sf.super_frm_mode,
+                    (unsigned int)ret);
+        return i6c_enc_mi_err(ret);
+    }
+
+    prio = x->priority;
+    if ((ret = st->venc.set_rc_prio(enc->device, (unsigned int)chn, &prio)) != 0) {
+        HAL_LOG_ERR("MI_VENC_SetRcPriority(chn %d, %u) failed: %#x", chn, prio, (unsigned int)ret);
+        return i6c_enc_mi_err(ret);
+    }
+
+    HAL_LOG_INFO("venc chn %d: super frame mode %u, I %u bits, P %u bits, priority %s", chn,
+                 sf.super_frm_mode, sf.super_i_frm_bits_thr, sf.super_p_frm_bits_thr,
+                 prio == MI3_VENC_RC_PRIORITY_FRAMEBITS_FIRST ? "frame bits" : "bitrate");
+    return RSS_OK;
+}
+
+/*
+ * Both pushes, for the create and reapply paths. Failures are logged by the
+ * pushes and not propagated: a stream whose extras could not be applied still
+ * runs, as it did before they existed.
+ */
+static void i6c_enc_push_extras(infinity6c_state_t *st, int chn)
+{
+    (void)i6c_enc_push_rc(st, chn);
+    (void)i6c_enc_push_superfrm(st, chn);
 }
 
 /* ================================================================
@@ -1067,6 +1298,8 @@ static int i6c_enc_pool(infinity6c_state_t *st, unsigned int device, const rss_v
 int hal_enc_create_channel(void *ctx, int chn, const rss_video_config_t *cfg)
 {
     infinity6c_venc_chn_t *enc;
+    const i6c_venc_rcx_t *rcx;
+    rss_video_config_t eff;
     mi3_venc_type_t codec;
     mi3_venc_chn_attr_t attr;
     unsigned int device;
@@ -1082,6 +1315,20 @@ int hal_enc_create_channel(void *ctx, int chn, const rss_video_config_t *cfg)
     enc = &st->enc[chn];
     if (enc->created)
         return RSS_ERR_BUSY;
+
+    /*
+     * The config as the extras record amends it. Frame bounds set at run time
+     * outlive the destroy and re-create rvd does for set-resolution and
+     * set-codec, and they win over rvd's copy: its set-qp-bounds-per-frame
+     * handler never updates that copy, so it would restore stale bounds.
+     */
+    rcx = &st->enc_rcx[chn];
+    eff = *cfg;
+    if (rcx->frame_set) {
+        eff.min_qp = rcx->min_qp;
+        eff.max_qp = rcx->max_qp;
+    }
+    cfg = &eff;
 
     if ((ret = i6c_enc_device(cfg->codec, &device)) != RSS_OK) {
         HAL_LOG_ERR("i6c_venc: codec %d is not encoded by this part", (int)cfg->codec);
@@ -1111,7 +1358,7 @@ int hal_enc_create_channel(void *ctx, int chn, const rss_video_config_t *cfg)
         return ret;
 
     i6c_enc_fill_attrib(&attr.ve_attr, cfg, codec);
-    i6c_enc_fill_rate(&attr.rc_attr, cfg, codec);
+    i6c_enc_rc_note(st, chn, i6c_enc_fill_rate(&attr.rc_attr, cfg, codec, rcx));
 
     if ((ret = st->venc.create_chn(device, (unsigned int)chn, &attr)) != 0) {
         HAL_LOG_ERR("MI_VENC_CreateChn(dev %u, chn %d) failed: %d", device, chn, ret);
@@ -1156,6 +1403,9 @@ int hal_enc_create_channel(void *ctx, int chn, const rss_video_config_t *cfg)
      */
     HAL_LOG_INFO("infinity6c: venc chn %d created on dev %u, %ux%u", chn, device, cfg->width,
                  cfg->height);
+
+    /* The extras last: SetRcParam and its kin need the channel to exist. */
+    i6c_enc_push_extras(st, chn);
     return RSS_OK;
 
 fail:
@@ -1476,7 +1726,7 @@ int hal_enc_request_idr(void *ctx, int chn)
  * ================================================================ */
 
 /*
- * i6c_enc_reapply_rate -- rebuild the rate half from the cached settings.
+ * i6c_enc_write_rate -- rebuild the rate half from the cached settings.
  *
  * The whole attribute is fetched rather than only rebuilt, so that the codec
  * half written back is byte-for-byte what the driver already holds. It compares
@@ -1484,7 +1734,7 @@ int hal_enc_request_idr(void *ctx, int chn)
  * a locally reconstructed copy risks being rejected over a field neither the
  * caller nor this function meant to touch.
  */
-static int i6c_enc_reapply_rate(infinity6c_state_t *st, int chn)
+static int i6c_enc_write_rate(infinity6c_state_t *st, int chn)
 {
     infinity6c_venc_chn_t *enc = &st->enc[chn];
     mi3_venc_type_t codec;
@@ -1502,7 +1752,7 @@ static int i6c_enc_reapply_rate(infinity6c_state_t *st, int chn)
         return RSS_ERR_IO;
     }
 
-    i6c_enc_fill_rate(&attr.rc_attr, &enc->cfg, codec);
+    i6c_enc_rc_note(st, chn, i6c_enc_fill_rate(&attr.rc_attr, &enc->cfg, codec, &st->enc_rcx[chn]));
 
     if ((ret = st->venc.set_chn_attr(enc->device, (unsigned int)chn, &attr)) != 0) {
         HAL_LOG_ERR("MI_VENC_SetChnAttr(chn %d) failed: %d", chn, ret);
@@ -1510,6 +1760,20 @@ static int i6c_enc_reapply_rate(infinity6c_state_t *st, int chn)
     }
 
     return RSS_OK;
+}
+
+/*
+ * i6c_enc_reapply_rate -- the rate half, then the extras after it, for every
+ * bitrate, GOP, frame-rate and mode change. The extras' outcome is logged and
+ * not returned: it is not what the caller asked about.
+ */
+static int i6c_enc_reapply_rate(infinity6c_state_t *st, int chn)
+{
+    int ret = i6c_enc_write_rate(st, chn);
+
+    if (ret == RSS_OK)
+        i6c_enc_push_extras(st, chn);
+    return ret;
 }
 
 int hal_enc_set_rc_mode(void *ctx, int chn, rss_rc_mode_t mode, uint32_t bitrate)
@@ -1555,6 +1819,356 @@ int hal_enc_set_fps(void *ctx, int chn, uint32_t fps_num, uint32_t fps_den)
     st->enc[chn].cfg.fps_den = fps_den;
 
     return i6c_enc_reapply_rate(st, chn);
+}
+
+/* ================================================================
+ * RATE-CONTROL EXTRAS: THE OPS
+ *
+ *   op (raptorctl)              CBR             VBR / AVBR          fixed QP
+ *   qp_bounds (set-qp-bounds)   RcParam frame   channel attribute   remembered
+ *   qp_bounds_per_frame         RcParam I+frame RcParam I + attr    remembered
+ *   qp_ip_delta (enc-set)       RcParam         RcParam             I = P - delta
+ *   qp (enc-set)                remembered      remembered          P = qp
+ *   max_pic_size                RcParam         RcParam             remembered
+ *   super_frame                 SetSuperFrameCfg + SetRcPriority, any mode
+ *
+ * "Remembered" means accepted, kept in the record and applied if the channel
+ * later moves to a mode that has the field -- how set-bitrate already behaves on
+ * a fixed-QP channel. MI has no P-only bound: the frame bounds act as the P
+ * bounds, and in VBR/AVBR the I-frame bounds nest inside them.
+ *
+ * The sign of the I/P delta is undocumented ("IPQP change value"); measured on
+ * an SSC377D it is I = P - delta: +6 lowered the I-frame QP against P, -6
+ * raised it, and -6 cut night keyframes from 228 to 57 KB. raptor's value
+ * passes straight through, and the fixed-QP split reads it the same way.
+ *
+ * Left unpublished on purpose: qp_pb_delta (no B frames), and max_psnr,
+ * rc_options and gop_mode, which MI has no equivalent for.
+ * ================================================================ */
+
+/* The channel exists and is H.26x: JPEG has no I/P frames to bound. */
+static int i6c_enc_rc_check(infinity6c_state_t *st, int chn)
+{
+    infinity6c_venc_chn_t *enc = &st->enc[chn];
+
+    if (!enc->created)
+        return RSS_ERR_INVAL;
+    if (enc->device == MI3_VENC_DEV_JPEG)
+        return RSS_ERR_NOTSUP;
+    return RSS_OK;
+}
+
+/* What an op may change, saved before it does, so a refused op leaves no trace. */
+typedef struct {
+    i6c_venc_rcx_t x;
+    int16_t min_qp, max_qp;
+} i6c_enc_rc_undo;
+
+static void i6c_enc_rc_save(infinity6c_state_t *st, int chn, i6c_enc_rc_undo *u)
+{
+    u->x = st->enc_rcx[chn];
+    u->min_qp = st->enc[chn].cfg.min_qp;
+    u->max_qp = st->enc[chn].cfg.max_qp;
+}
+
+/*
+ * The record has changed: write the rate half again if the change lives there
+ * (VBR/AVBR frame bounds, the fixed-QP pair), then push RcParam. Unlike the
+ * reapply path, the outcome is the op's answer, and a failure puts the record
+ * and the config back (and rewrites the rate half, if it got that far). A
+ * refused setting must not come back at the next create: rvd does not persist
+ * one either.
+ */
+static int i6c_enc_rc_apply(infinity6c_state_t *st, int chn, bool attr, const i6c_enc_rc_undo *u)
+{
+    int ret = attr ? i6c_enc_write_rate(st, chn) : RSS_OK;
+    bool wrote = attr && ret == RSS_OK;
+
+    if (ret == RSS_OK)
+        ret = i6c_enc_push_rc(st, chn);
+    if (ret != RSS_OK) {
+        st->enc_rcx[chn] = u->x;
+        st->enc[chn].cfg.min_qp = u->min_qp;
+        st->enc[chn].cfg.max_qp = u->max_qp;
+        if (wrote)
+            (void)i6c_enc_write_rate(st, chn);
+    }
+    return ret;
+}
+
+/* Whether the frame bounds of this channel's mode live in the channel attribute. */
+static bool i6c_enc_bounds_in_attr(infinity6c_state_t *st, int chn)
+{
+    int lo, hi;
+    i6c_rc_arm arm = i6c_enc_rate_now(st, chn, &lo, &hi);
+
+    return arm == I6C_RC_ARM_VBR || arm == I6C_RC_ARM_AVBR;
+}
+
+/*
+ * hal_enc_set_qp_bounds -- the frame QP bounds. A negative side is released:
+ * VBR/AVBR's attribute takes this HAL's default for it (20 or 48), CBR's
+ * RcParam MI's full range (12 or 48).
+ */
+int hal_enc_set_qp_bounds(void *ctx, int chn, int min_qp, int max_qp)
+{
+    i6c_enc_rc_undo undo;
+    i6c_venc_rcx_t *x;
+    unsigned flags = 0;
+    int16_t lo, hi;
+    int ret;
+
+    I6C_ENTER(ctx, chn, st);
+
+    if ((ret = i6c_enc_rc_check(st, chn)) != RSS_OK)
+        return ret;
+    if (i6c_rc_take_pair(min_qp, max_qp, &lo, &hi, &flags) != RSS_OK) {
+        HAL_LOG_ERR("venc chn %d: QP bounds [%d, %d] are the wrong way round", chn, min_qp, max_qp);
+        return RSS_ERR_INVAL;
+    }
+    i6c_enc_rc_note(st, chn, flags);
+
+    i6c_enc_rc_save(st, chn, &undo);
+    x = &st->enc_rcx[chn];
+    x->any = true;
+    x->frame_set = true;
+    x->min_qp = lo;
+    x->max_qp = hi;
+    st->enc[chn].cfg.min_qp = lo;
+    st->enc[chn].cfg.max_qp = hi;
+
+    return i6c_enc_rc_apply(st, chn, i6c_enc_bounds_in_attr(st, chn), &undo);
+}
+
+/*
+ * hal_enc_set_qp_bounds_per_frame -- I-frame bounds, and P bounds that are the
+ * frame bounds (MI has no P-only pair). Either pair may be released with
+ * negative values; a pair the wrong way round refuses the whole call.
+ */
+int hal_enc_set_qp_bounds_per_frame(void *ctx, int chn, int min_i, int max_i, int min_p, int max_p)
+{
+    i6c_enc_rc_undo undo;
+    i6c_venc_rcx_t *x;
+    unsigned flags = 0;
+    int16_t ilo, ihi, plo, phi;
+    int ret;
+
+    I6C_ENTER(ctx, chn, st);
+
+    if ((ret = i6c_enc_rc_check(st, chn)) != RSS_OK)
+        return ret;
+    if (i6c_rc_take_pair(min_i, max_i, &ilo, &ihi, &flags) != RSS_OK ||
+        i6c_rc_take_pair(min_p, max_p, &plo, &phi, &flags) != RSS_OK) {
+        HAL_LOG_ERR("venc chn %d: QP bounds I [%d, %d] P [%d, %d]: a pair is the wrong way round",
+                    chn, min_i, max_i, min_p, max_p);
+        return RSS_ERR_INVAL;
+    }
+    i6c_enc_rc_note(st, chn, flags);
+
+    i6c_enc_rc_save(st, chn, &undo);
+    x = &st->enc_rcx[chn];
+    x->any = true;
+    x->iframe_set = true;
+    x->min_iqp = ilo;
+    x->max_iqp = ihi;
+    x->frame_set = true;
+    x->min_qp = plo;
+    x->max_qp = phi;
+    st->enc[chn].cfg.min_qp = plo;
+    st->enc[chn].cfg.max_qp = phi;
+
+    return i6c_enc_rc_apply(st, chn, i6c_enc_bounds_in_attr(st, chn), &undo);
+}
+
+/* hal_enc_set_qp_ip_delta -- s32IPQPDelta, clamped to [-12, 12]. */
+int hal_enc_set_qp_ip_delta(void *ctx, int chn, int delta)
+{
+    i6c_enc_rc_undo undo;
+    i6c_venc_rcx_t *x;
+    unsigned flags = 0;
+    int ret;
+
+    I6C_ENTER(ctx, chn, st);
+
+    if ((ret = i6c_enc_rc_check(st, chn)) != RSS_OK)
+        return ret;
+
+    i6c_enc_rc_save(st, chn, &undo);
+    x = &st->enc_rcx[chn];
+    x->any = true;
+    x->delta_set = true;
+    x->ip_delta =
+        (int16_t)i6c_rc_clamp(delta, I6C_RC_DELTA_MIN, I6C_RC_DELTA_MAX, &flags, I6C_RC_F_RANGE);
+    i6c_enc_rc_note(st, chn, flags);
+
+    /* On a fixed-QP channel the delta splits the attribute's I/P pair. */
+    return i6c_enc_rc_apply(st, chn, st->enc[chn].cfg.rc_mode == RSS_RC_FIXQP, &undo);
+}
+
+/*
+ * hal_enc_set_qp -- the fixed-QP P-frame QP, the I-frame one following it less
+ * the delta. Remembered on any other mode; negative releases it to init_qp.
+ */
+int hal_enc_set_qp(void *ctx, int chn, int qp)
+{
+    i6c_enc_rc_undo undo;
+    i6c_venc_rcx_t *x;
+    unsigned flags = 0;
+    int ret;
+
+    I6C_ENTER(ctx, chn, st);
+
+    if ((ret = i6c_enc_rc_check(st, chn)) != RSS_OK)
+        return ret;
+
+    i6c_enc_rc_save(st, chn, &undo);
+    x = &st->enc_rcx[chn];
+    x->qp_set = qp >= 0;
+    x->qp = x->qp_set
+                ? (int16_t)i6c_rc_clamp(qp, I6C_RC_QP_MIN, I6C_RC_QP_MAX, &flags, I6C_RC_F_RANGE)
+                : 0;
+    i6c_enc_rc_note(st, chn, flags);
+
+    if (st->enc[chn].cfg.rc_mode != RSS_RC_FIXQP)
+        return RSS_OK;
+    return i6c_enc_rc_apply(st, chn, true, &undo);
+}
+
+/*
+ * hal_enc_set_max_pic_size -- MaxISize and MaxPSize, from kbits; 0 lifts a cap.
+ * The driver's unit is unknown (see I6C_RC_SIZE_UNIT_BITS); RSS_VENC_SIZE_UNIT_BITS
+ * overrides the bits-per-unit assumed, read once.
+ */
+static uint32_t i6c_enc_size_unit_bits(infinity6c_state_t *st)
+{
+    const char *s;
+    char *end = NULL;
+    unsigned long v;
+
+    if (st->enc_size_unit_bits)
+        return st->enc_size_unit_bits;
+
+    st->enc_size_unit_bits = I6C_RC_SIZE_UNIT_BITS;
+    if (!(s = getenv("RSS_VENC_SIZE_UNIT_BITS")) || !*s)
+        return st->enc_size_unit_bits;
+
+    v = strtoul(s, &end, 10);
+    if (*end || v < 1 || v > 65536)
+        HAL_LOG_WARN("infinity6c: RSS_VENC_SIZE_UNIT_BITS=%s ignored (bits per unit, 1-65536)", s);
+    else
+        st->enc_size_unit_bits = (uint32_t)v;
+    HAL_LOG_INFO("infinity6c: max picture size in units of %u bits", st->enc_size_unit_bits);
+    return st->enc_size_unit_bits;
+}
+
+int hal_enc_set_max_pic_size(void *ctx, int chn, uint32_t max_i_kbits, uint32_t max_p_kbits)
+{
+    i6c_enc_rc_undo undo;
+    i6c_venc_rcx_t *x;
+    int ret;
+
+    I6C_ENTER(ctx, chn, st);
+
+    if ((ret = i6c_enc_rc_check(st, chn)) != RSS_OK)
+        return ret;
+
+    i6c_enc_rc_save(st, chn, &undo);
+    x = &st->enc_rcx[chn];
+    x->any = true;
+    x->max_i_size = i6c_rc_size_of_kbits(max_i_kbits, i6c_enc_size_unit_bits(st));
+    x->max_p_size = i6c_rc_size_of_kbits(max_p_kbits, i6c_enc_size_unit_bits(st));
+
+    return i6c_enc_rc_apply(st, chn, false, &undo);
+}
+
+/*
+ * hal_enc_set_super_frame -- the hard per-frame limit: discard or re-encode a
+ * frame over the threshold (bits). Re-encode forces frame-bits-first priority,
+ * since under bitrate-first, which rvd always sends, it never fires.
+ */
+int hal_enc_set_super_frame(void *ctx, int chn, const rss_super_frame_cfg_t *cfg)
+{
+    i6c_enc_rc_undo undo;
+    i6c_venc_rcx_t *x;
+    bool forced;
+    int ret;
+
+    I6C_ENTER(ctx, chn, st);
+
+    if (!cfg)
+        return RSS_ERR_INVAL;
+    if ((ret = i6c_enc_rc_check(st, chn)) != RSS_OK)
+        return ret;
+    if (cfg->mode != RSS_SUPERFRM_NONE && cfg->mode != RSS_SUPERFRM_DISCARD &&
+        cfg->mode != RSS_SUPERFRM_REENCODE)
+        return RSS_ERR_INVAL;
+
+    i6c_enc_rc_save(st, chn, &undo);
+    x = &st->enc_rcx[chn];
+    x->priority = i6c_rc_priority(cfg->mode, cfg->priority, &forced);
+    if (forced && !x->warned_prio) {
+        x->warned_prio = true;
+        HAL_LOG_WARN("venc chn %d: re-encode needs frame-bits-first rate control, so the RC "
+                     "priority is frame bits rather than the %s asked for",
+                     chn, cfg->priority == RSS_RC_PRIO_RDO ? "RDO" : "bitrate");
+    }
+    x->superfrm.super_frm_mode = (uint32_t)cfg->mode;
+    x->superfrm.super_i_frm_bits_thr = cfg->i_bits_thr;
+    x->superfrm.super_p_frm_bits_thr = cfg->p_bits_thr;
+    x->superfrm.super_b_frm_bits_thr = 0;
+    x->superfrm_set = true;
+
+    if ((ret = i6c_enc_push_superfrm(st, chn)) != RSS_OK)
+        st->enc_rcx[chn] = undo.x;
+    return ret;
+}
+
+/*
+ * hal_enc_get_super_frame -- what was sent, priority included; before any set,
+ * what the driver holds.
+ */
+int hal_enc_get_super_frame(void *ctx, int chn, rss_super_frame_cfg_t *cfg)
+{
+    infinity6c_venc_chn_t *enc;
+    i6c_venc_rcx_t *x;
+    mi3_venc_super_frame_cfg_t sf;
+    uint32_t prio;
+    int ret;
+
+    I6C_ENTER(ctx, chn, st);
+
+    if (!cfg)
+        return RSS_ERR_INVAL;
+    if ((ret = i6c_enc_rc_check(st, chn)) != RSS_OK)
+        return ret;
+
+    enc = &st->enc[chn];
+    x = &st->enc_rcx[chn];
+    if (x->superfrm_set) {
+        sf = x->superfrm;
+        prio = x->priority;
+    } else {
+        if (!st->venc.get_superfrm || !st->venc.get_rc_prio)
+            return RSS_ERR_NOTSUP;
+        memset(&sf, 0, sizeof(sf));
+        prio = 0;
+        if ((ret = st->venc.get_superfrm(enc->device, (unsigned int)chn, &sf)) != 0 ||
+            (ret = st->venc.get_rc_prio(enc->device, (unsigned int)chn, &prio)) != 0) {
+            HAL_LOG_ERR("MI_VENC_GetSuperFrameCfg/GetRcPriority(chn %d) failed: %d", chn, ret);
+            return RSS_ERR_IO;
+        }
+    }
+
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->mode = (rss_super_frame_mode_t)sf.super_frm_mode;
+    cfg->i_bits_thr = sf.super_i_frm_bits_thr;
+    cfg->p_bits_thr = sf.super_p_frm_bits_thr;
+    cfg->priority =
+        prio == MI3_VENC_RC_PRIORITY_FRAMEBITS_FIRST ? RSS_RC_PRIO_FRAMEBITS : RSS_RC_PRIO_BITRATE;
+    /* MI's re-encode count is fixed at four; the field is T32's. */
+    cfg->max_reencode = 0;
+
+    return RSS_OK;
 }
 
 int hal_enc_query(void *ctx, int chn, bool *busy)
@@ -1673,6 +2287,12 @@ void i6c_teardown_all(infinity6c_state_t *st)
             st->enc_dev_up[i] = false;
         }
     }
+
+    /*
+     * The one place the extras records are cleared: they outlive a single
+     * channel's destroy on purpose, and nothing outlives this.
+     */
+    memset(st->enc_rcx, 0, sizeof(st->enc_rcx));
 
     /* Forced rather than reference counted: the daemon is going away. */
     st->pipeline_refs = 1;

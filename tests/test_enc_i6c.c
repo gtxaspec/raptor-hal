@@ -379,6 +379,9 @@ static void bring_up_both(rss_hal_ctx_t *ctx, infinity6c_state_t *st)
  * TESTS
  * ================================================================ */
 
+/* Nothing asked of the rate-control extras: the path without them. */
+static const i6c_venc_rcx_t no_rcx;
+
 static void test_the_sub_cascades_off_the_main(void)
 {
     infinity6c_state_t st;
@@ -650,14 +653,14 @@ static void test_rc_modes_use_the_drivers_numbering(void)
         cfg.rc_mode = expect[i].ask;
         cfg.bitrate = 5000000;
 
-        i6c_enc_fill_rate(&rate, &cfg, MI3_VENC_MODTYPE_H264E);
+        (void)i6c_enc_fill_rate(&rate, &cfg, MI3_VENC_MODTYPE_H264E, &no_rcx);
         CHECK((unsigned)rate.rc_mode == expect[i].h264, "H.264 %s -> %u, got %u",
               expect[i].proc_name, expect[i].h264, rate.rc_mode);
 
         /* The half that used to be unreachable: H.265 CBR was refused outright
          * and H.265 AVBR oopsed the kernel, both because the number was one
          * low. Neither is substituted any more. */
-        i6c_enc_fill_rate(&rate, &cfg, MI3_VENC_MODTYPE_H265E);
+        (void)i6c_enc_fill_rate(&rate, &cfg, MI3_VENC_MODTYPE_H265E, &no_rcx);
         CHECK((unsigned)rate.rc_mode == expect[i].h265, "H.265 %s -> %u, got %u",
               expect[i].proc_name, expect[i].h265, rate.rc_mode);
     }
@@ -701,7 +704,7 @@ static void test_qp_bounds_are_not_inverted(void)
         cfg.bitrate = 4000000;
         cfg.min_qp = -1;
         cfg.max_qp = -1;
-        i6c_enc_fill_rate(&rate, &cfg, MI3_VENC_MODTYPE_H265E);
+        (void)i6c_enc_fill_rate(&rate, &cfg, MI3_VENC_MODTYPE_H265E, &no_rcx);
         CHECK(rate.attr_h264_vbr.max_qp >= rate.attr_h264_vbr.min_qp,
               "mode %d default MaxQp %u must not sit below MinQp %u", (int)vbr_modes[i],
               rate.attr_h264_vbr.max_qp, rate.attr_h264_vbr.min_qp);
@@ -709,7 +712,7 @@ static void test_qp_bounds_are_not_inverted(void)
         /* And a configured pair reaches the fields it names. */
         cfg.min_qp = 18;
         cfg.max_qp = 44;
-        i6c_enc_fill_rate(&rate, &cfg, MI3_VENC_MODTYPE_H265E);
+        (void)i6c_enc_fill_rate(&rate, &cfg, MI3_VENC_MODTYPE_H265E, &no_rcx);
         CHECK(rate.attr_h264_vbr.max_qp == 44, "max_qp 44 -> MaxQp, got %u",
               rate.attr_h264_vbr.max_qp);
         CHECK(rate.attr_h264_vbr.min_qp == 18, "min_qp 18 -> MinQp, got %u",

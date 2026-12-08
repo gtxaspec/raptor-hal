@@ -23,6 +23,7 @@
 
 #include "i6c_internal.h"
 #include "i6c_mi.h"
+#include "i6c_venc_rc.h"
 
 /* ================================================================
  * FIXED TOPOLOGY
@@ -543,6 +544,18 @@ typedef struct {
 
     infinity6c_fs_chn_t fs[I6C_MAX_CHN];
     infinity6c_venc_chn_t enc[I6C_MAX_CHN];
+
+    /*
+     * The encoder rate-control extras each channel was asked for (I-frame cap,
+     * QP bounds, I/P delta, super frame), indexed like enc[]. Separate because
+     * hal_enc_destroy_channel clears enc[chn] and rvd re-creates a channel on
+     * set-resolution and set-codec; only i6c_teardown_all clears these. See
+     * i6c_venc_rc.h.
+     */
+    i6c_venc_rcx_t enc_rcx[I6C_MAX_CHN];
+
+    /* Bits per MaxISize/MaxPSize unit; 0 until RSS_VENC_SIZE_UNIT_BITS is read. */
+    uint32_t enc_size_unit_bits;
 
     /*
      * Audio capture -- src/infinity6c/hal_audio.c, and only ever touched by the
