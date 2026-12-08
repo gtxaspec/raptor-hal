@@ -20,7 +20,10 @@
  * stride the caller leaves at 0 gets YOLOv5's stock anchors.
  * The runtime needs nmem= on the kernel command line, and on a T41 the
  * L2 cache's share of the on-chip SRAM at 128 KiB (CCU MSCR) for soc-nna
- * to map the ORAM where it expects it.
+ * to map the ORAM where it expects it. The model's forward memory comes
+ * from nmem on its first get_input/get_output/run; when it does not fit,
+ * the runtime ends the process, so create refuses a model whose forward
+ * memory, frame and a reserve do not fit in nmem (hal_ivs_nmem.h).
  *
  * Every runtime call runs on core 0: a T41's core 1 takes Reserved
  * Instruction on the NN instructions (the vendor samples pin the process
@@ -41,6 +44,7 @@ extern "C" {
 #include "hal_internal.h"
 }
 
+#include "hal_ivs_nmem.h"
 #include "hal_ivs_nna_pin.h"
 #include "hal_ivs_yolo.h"
 
@@ -214,6 +218,23 @@ extern "C" void *hal_jzdl_create(const rss_ivs_jzdl_param_t *param)
         return NULL;
     }
 
+    /*
+     * The runtime takes the forward memory from nmem on the first
+     * get_input/get_output/run and calls exit(1) when it does not fit,
+     * with no error back to us. Refuse such a model while we still can.
+     */
+    long long fwd = (long long)ctx->net->get_forward_memory_size();
+    long long nmem = nna_nmem_size("/proc/cmdline");
+    if (!nna_nmem_fits(nmem, fwd, param->width, param->height)) {
+        HAL_LOG_ERR("NNA: %s needs %lld bytes of nmem (forward memory %lld, a %dx%d frame, "
+                    "%d reserved) and nmem is %lld; raise nmem= on the kernel command line",
+                    param->model_path, nna_nmem_need(fwd, param->width, param->height), fwd,
+                    param->width, param->height, NNA_NMEM_RESERVE, nmem);
+        ctx_free(ctx);
+        runtime_deinit();
+        return NULL;
+    }
+
     if (ctx->net->get_input_names().empty()) {
         HAL_LOG_ERR("NNA: model has no input tensor");
         ctx_free(ctx);
@@ -264,8 +285,7 @@ extern "C" void *hal_jzdl_create(const rss_ivs_jzdl_param_t *param)
     }
 
     HAL_LOG_INFO("NNA: model loaded: %s (input %dx%dx%d, %d outputs, forward memory %lld)",
-                 param->model_path, ctx->input_w, ctx->input_h, ctx->input_c, ctx->n_out,
-                 (long long)ctx->net->get_forward_memory_size());
+                 param->model_path, ctx->input_w, ctx->input_h, ctx->input_c, ctx->n_out, fwd);
     HAL_LOG_INFO("NNA: ready (%dx%d -> %dx%d, %d classes, conf=%.2f, nms=%.2f)", ctx->frame_w,
                  ctx->frame_h, ctx->input_w, ctx->input_h, param->num_classes,
                  (double)param->conf_threshold, (double)param->nms_threshold);
