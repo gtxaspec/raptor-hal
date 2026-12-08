@@ -685,6 +685,15 @@ typedef struct {
      * clear, which is every Ingenic row.
      */
     bool enabled;
+    /*
+     * The tuning overrides this knob: a value is accepted and reads back as
+     * set, and the picture does not change, whatever the knob or the module
+     * switch is set to. Infinity6C's ColorTransEX preset does this to the knobs
+     * composed into the colour transform. A client shows such a knob as not
+     * applied. False where nothing can override a knob, which is every
+     * Ingenic row.
+     */
+    bool overridden;
 } rss_isp_knob_t;
 
 /* ================================================================
