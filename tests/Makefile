@@ -35,12 +35,21 @@ CXX ?= g++
 test_nna_pin: test_nna_pin.cpp ../src/hal_ivs_nna_pin.h
 	$(CXX) -std=c++11 -Wall -Wextra -Werror -g -fsanitize=$(SAN) -I../src $< -o $@
 
-test: tests $(RC_BINS) test_nna_pin
+# The Ingenic ISP setters and knob caps, on the host: the real src/hal_isp.c for
+# T31 with the IMP entry points stubbed (imp_stubs.c aborts if one is reached).
+IMP_HEADERS = $(INGENIC_HEADERS)/T31/1.1.6/en
+test_isp_imp: test_isp_imp.c imp_stubs.c ../src/hal_isp.c ../src/hal_mode.c ../src/hal_internal.h ../include/raptor_hal.h
+	$(CC) -Wall -Wextra -std=c11 -D_GNU_SOURCE -g -fsanitize=$(SAN) -DPLATFORM_T31=1 \
+		-DHAL_MODULE_VIDEO=1 -I../include -I../src -I$(IMP_HEADERS) -I$(IMP_HEADERS)/imp \
+		-o $@ test_isp_imp.c imp_stubs.c ../src/hal_mode.c $(LDFLAGS)
+
+test: tests $(RC_BINS) test_nna_pin test_isp_imp
 	./tests
 	for t in $(RC_BINS); do ./$$t || exit 1; done
 	./test_nna_pin
+	./test_isp_imp
 
 clean:
-	rm -f tests tests_rc_* test_nna_pin
+	rm -f tests tests_rc_* test_nna_pin test_isp_imp
 
 .PHONY: test clean
