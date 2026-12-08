@@ -28,6 +28,7 @@
 #include "infinity6c_state.h"
 
 #include <ctype.h>
+#include <stdlib.h>
 
 /* ================================================================
  * FORMAT MAPPING
@@ -271,13 +272,39 @@ static int i6c_snr_select(infinity6c_state_t *st, unsigned short width, unsigned
  * ================================================================ */
 
 /*
+ * i6c_scl_ring_div -- the ring holds 1/div of a frame.
+ *
+ * The main encoder reads its frame out of this ring while the scaler is still
+ * writing it. When the encoder starts late -- the same engine also encodes the
+ * cascade sub, and every IDR -- the scaler laps it: MI counts a RewindCnt on the
+ * VENC input port, the frame is lost, and the next one is an IDR. A quarter
+ * frame, the vendor reference, leaves about 10 ms of slack at 25 fps. Under a
+ * 1440p main with a 720p sub that was not enough on a YMF46D: 80% of main frames
+ * rewound, the stream turned to all IDRs at half rate, and the IDRs' own encode
+ * time kept it there.
+ *
+ * RSS_SCL_RING_DIV picks the depth: 4 = a quarter (the default), 2 = a half,
+ * 1 = a whole frame. Each step down costs MMA, width x height x 1.5 / div.
+ */
+static unsigned int i6c_scl_ring_div(void)
+{
+    const char *env = getenv("RSS_SCL_RING_DIV");
+    int div = env ? atoi(env) : 4;
+
+    if (div != 1 && div != 2 && div != 4) {
+        HAL_LOG_WARN("infinity6c: RSS_SCL_RING_DIV=%s is not 1, 2 or 4 -- using 4", env);
+        div = 4;
+    }
+    return (unsigned int)div;
+}
+
+/*
  * i6c_pool_configure -- the private ring pool SCL hands frames out of.
  *
  * Not a tuning step. A stage that passes frames on through a ring needs a pool
  * of its own configured before it starts, and the ring line count is how much of
- * a frame accumulates before the next stage may begin on it -- a quarter of the
- * frame here, which is what the vendor's sample code uses and what keeps the
- * encoder from waiting on a whole frame.
+ * a frame accumulates before the next stage may begin on it -- a fraction of the
+ * frame, see i6c_scl_ring_div.
  */
 static int i6c_pool_configure(infinity6c_state_t *st)
 {
@@ -291,13 +318,16 @@ static int i6c_pool_configure(infinity6c_state_t *st)
     pool.config.pre_dev_priv_ring_pool_config.devid = I6C_SCL_DEV;
     pool.config.pre_dev_priv_ring_pool_config.max_width = st->plane.cap_rect.width;
     pool.config.pre_dev_priv_ring_pool_config.max_height = st->plane.cap_rect.height;
-    pool.config.pre_dev_priv_ring_pool_config.ring_line = st->plane.cap_rect.height / 4;
+    pool.config.pre_dev_priv_ring_pool_config.ring_line =
+        st->plane.cap_rect.height / i6c_scl_ring_div();
 
     if ((ret = st->sys.config_pool(I6C_SOC_ID, &pool)) != 0) {
         HAL_LOG_ERR("MI_SYS_ConfigPrivateMMAPool(SCL ring) failed: %d", ret);
         return RSS_ERR_IO;
     }
 
+    HAL_LOG_INFO("infinity6c: SCL ring %u of %u lines",
+                 pool.config.pre_dev_priv_ring_pool_config.ring_line, st->plane.cap_rect.height);
     return RSS_OK;
 }
 
