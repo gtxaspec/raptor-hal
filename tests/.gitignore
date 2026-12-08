@@ -1,4 +1,5 @@
 test_nna_pin
+test_nna_nmem
 test_isp_imp_*
 test_isp_i6c
 test_enc_i6c
