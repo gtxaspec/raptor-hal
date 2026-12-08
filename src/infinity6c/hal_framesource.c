@@ -913,6 +913,7 @@ void i6c_pipeline_destroy(infinity6c_state_t *st)
         }
         st->fs[i].configured = false;
         st->fs[i].shadow = false;
+        st->fs_port_of[i] = -1;
     }
     st->scl_video_port = -1;
     st->iq_file[0] = '\0';
@@ -1207,6 +1208,36 @@ int i6c_fs_enable_port(infinity6c_state_t *st, int port)
     return RSS_OK;
 }
 
+/*
+ * i6c_fs_disable_port -- stop a port producing, and keep everything else.
+ *
+ * The configuration, the bind and the snapshot mark all stay, so the same port
+ * comes back with i6c_fs_enable_port. This is how a snapshot port rests between
+ * readers: a frame-base port writes every frame the scaler produces whether or
+ * not its consumer takes one, and MI's rate ratio on the bind drops the surplus
+ * only after it has been written (a JL12D2, 2026-11-24: a 1280x960 snapshot
+ * port written at 19.99 fps, 732 of 743 frames discarded, with the JPEG channel
+ * idle on demand -- about 37 MB/s of DRAM writes for nothing).
+ */
+int i6c_fs_disable_port(infinity6c_state_t *st, int port)
+{
+    int ret;
+
+    if (port < 0 || port >= I6C_MAX_CHN)
+        return RSS_ERR_INVAL;
+    if (!st->fs[port].enabled)
+        return RSS_OK;
+
+    ret = st->scl.disable_port(I6C_DEV_ID(I6C_SCL_DEV), I6C_SCL_CHN, (unsigned int)port);
+    st->fs[port].enabled = false;
+    if (ret) {
+        HAL_LOG_ERR("MI_SCL_DisableOutputPort(%d) failed: %d", port, ret);
+        return RSS_ERR_IO;
+    }
+
+    return RSS_OK;
+}
+
 void i6c_fs_release_port(infinity6c_state_t *st, int port)
 {
     if (port < 0 || port >= I6C_MAX_CHN)
@@ -1227,6 +1258,59 @@ void i6c_fs_release_port(infinity6c_state_t *st, int port)
         st->fs[port].configured = false;
 }
 
+/* The SCL port behind framesource channel `chn` (see fs_port_of). */
+int i6c_fs_port(const infinity6c_state_t *st, int chn)
+{
+    if (chn < 0 || chn >= I6C_MAX_CHN || st->fs_port_of[chn] < 0)
+        return chn;
+    return st->fs_port_of[chn];
+}
+
+/*
+ * i6c_sub_from_port -- RSS_SUB_SOURCE=port: a second video stream gets a scaler
+ * port of its own, bound frame-by-frame, instead of the VENC cascade.
+ *
+ * Opt-in while it is proven. The cascade is the vendor's sub-ring path, but on
+ * a JL12D2 (2026-11-13) it hung after ten minutes to
+ * an hour with the sub on: "[venc0_P0_MAIN] ... no wakeup event for more than 5
+ * seconds", then MI_SYS_UnBindChannelPort waiting forever on VENC chn 1 port 1
+ * (workingTask 2, FinishTask 0), and the watchdog's restarts ending in reboots.
+ * It also keeps a whole main frame in venc_ring_priMma (7.24 MiB at 2592x1944)
+ * and doubled the encoder's peak bus demand (a JL12D2, 2026-11-24). The other
+ * way: the main as a ring on port 0 and the sub on port 2 to the same H.26x
+ * device, frame mode.
+ */
+static bool i6c_sub_from_port(void)
+{
+    const char *s = getenv("RSS_SUB_SOURCE");
+
+    return s && !strcmp(s, "port");
+}
+
+/*
+ * i6c_fs_sub_port -- the port for a frame-mode sub `width` wide, or -1.
+ *
+ * A narrow port first (2, then 3), so the wide port 1 stays free for a
+ * full-resolution snapshot of the main (i6c_fs_spare_port); a wide one only if
+ * the sub is wider than the narrow scalers go.
+ */
+static int i6c_fs_sub_port(const infinity6c_state_t *st, unsigned int width)
+{
+    static const int order[] = {2, 3, 1};
+    size_t i;
+
+    for (i = 0; i < sizeof(order) / sizeof(order[0]); i++) {
+        int p = order[i];
+
+        if (p >= I6C_MAX_CHN || st->fs[p].configured || st->fs[p].snapshot)
+            continue;
+        if (!i6c_fs_port_takes_width(p, width))
+            continue;
+        return p;
+    }
+    return -1;
+}
+
 int hal_fs_create_channel(void *ctx, int chn, const rss_fs_config_t *cfg)
 {
     int ret;
@@ -1235,18 +1319,36 @@ int hal_fs_create_channel(void *ctx, int chn, const rss_fs_config_t *cfg)
 
     if (!cfg)
         return RSS_ERR_INVAL;
-    if (st->fs[chn].configured)
+    if (st->fs[i6c_fs_port(st, chn)].configured)
         return RSS_ERR_BUSY;
 
     if ((ret = i6c_pipeline_create(st, cfg)) != RSS_OK)
         return ret;
 
+    /* RSS_SUB_SOURCE=port: the second video stream on a frame-mode port of its own. */
+    if (st->scl_video_port >= 0 && i6c_sub_from_port()) {
+        unsigned int w = cfg->scaler.enable && cfg->scaler.out_width > 0
+                             ? (unsigned int)cfg->scaler.out_width
+                             : cfg->width;
+        int port = i6c_fs_sub_port(st, w);
+
+        if (port >= 0 && i6c_fs_apply(st, port, cfg) == RSS_OK) {
+            st->fs_port_of[chn] = port;
+            HAL_LOG_INFO("infinity6c: fs chn %d on SCL port %d, frame mode (RSS_SUB_SOURCE=port), "
+                         "%ux%u",
+                         chn, port, st->fs[port].width, st->fs[port].height);
+            return RSS_OK;
+        }
+        HAL_LOG_WARN("infinity6c: fs chn %d: no SCL port for a %u-wide frame-mode sub -- "
+                     "cascading it instead",
+                     chn, w);
+    }
+
     /*
      * One SCL output port feeds the encoder ring, and the first video framesource
-     * owns it. A second video stream is a VENC main->sub cascade off that port
-     * (a second SCL port cannot ring an H.26x channel), so it is recorded as a
-     * shadow: no port to apply, enable or tear down. The encoder makes the
-     * cascade at bind time; see i6c_bind_scl_to_venc.
+     * owns it. A second video stream is by default a VENC main->sub cascade off
+     * that port, so it is recorded as a shadow: no port to apply, enable or tear
+     * down. The encoder makes the cascade at bind time; see i6c_bind_scl_to_venc.
      */
     if (st->scl_video_port >= 0) {
         st->fs[chn].configured = true;
@@ -1269,28 +1371,34 @@ int hal_fs_create_channel(void *ctx, int chn, const rss_fs_config_t *cfg)
 
 int hal_fs_set_channel_attr(void *ctx, int chn, const rss_fs_config_t *cfg)
 {
+    int port;
+
     I6C_ENTER(ctx, chn, st);
+    port = i6c_fs_port(st, chn);
 
     if (!cfg)
         return RSS_ERR_INVAL;
-    if (!st->fs[chn].configured)
+    if (!st->fs[port].configured)
         return RSS_ERR_INVAL;
 
     /* A cascade sub carries no SCL port; its size is the encoder channel's. */
-    if (st->fs[chn].shadow)
+    if (st->fs[port].shadow)
         return RSS_OK;
 
-    return i6c_fs_apply(st, chn, cfg);
+    return i6c_fs_apply(st, port, cfg);
 }
 
 int hal_fs_enable_channel(void *ctx, int chn)
 {
-    I6C_ENTER(ctx, chn, st);
+    int port;
 
-    if (!st->fs[chn].configured)
+    I6C_ENTER(ctx, chn, st);
+    port = i6c_fs_port(st, chn);
+
+    if (!st->fs[port].configured)
         return RSS_ERR_INVAL;
 
-    return i6c_fs_enable_port(st, chn);
+    return i6c_fs_enable_port(st, port);
 }
 
 int hal_fs_disable_channel(void *ctx, int chn)
@@ -1298,6 +1406,7 @@ int hal_fs_disable_channel(void *ctx, int chn)
     int ret;
 
     I6C_ENTER(ctx, chn, st);
+    chn = i6c_fs_port(st, chn); /* the port from here on */
 
     /*
      * The port at this index is a snapshot channel's, not this framesource
@@ -1323,17 +1432,21 @@ int hal_fs_disable_channel(void *ctx, int chn)
 
 int hal_fs_destroy_channel(void *ctx, int chn)
 {
-    I6C_ENTER(ctx, chn, st);
+    int port;
 
-    if (!st->fs[chn].configured)
+    I6C_ENTER(ctx, chn, st);
+    port = i6c_fs_port(st, chn);
+
+    if (!st->fs[port].configured)
         return RSS_OK;
 
     hal_fs_disable_channel(ctx, chn);
     /* A snapshot channel's port survives its host index being destroyed; it is
      * released with the encoder channel that built it. */
-    if (!st->fs[chn].snapshot)
-        st->fs[chn].configured = false;
-    st->fs[chn].shadow = false;
+    if (!st->fs[port].snapshot)
+        st->fs[port].configured = false;
+    st->fs[port].shadow = false;
+    st->fs_port_of[chn] = -1;
     if (st->scl_video_port == chn)
         st->scl_video_port = -1;
 

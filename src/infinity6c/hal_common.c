@@ -232,6 +232,7 @@ static int hal_init(void *ctx, const rss_multi_sensor_config_t *cfg)
     st->isp_nr3d_req = 1;
     for (int i = 0; i < I6C_MAX_CHN; i++) {
         st->osd_src_port[i] = -1;
+        st->fs_port_of[i] = -1;
         st->enc[i].src_port = -1;
         st->enc[i].cascade_src = -1;
         st->enc[i].fd = -1;
@@ -416,8 +417,12 @@ static int i6c_bind_collapse(infinity6c_state_t *st, const rss_cell_t *src, cons
         return RSS_ERR_INVAL;
 
     /* The direct chain, with OSD disabled. */
+    /*
+     * rvd names a framesource channel; the bind wants the SCL port behind it,
+     * which differs only for a frame-mode sub (i6c_fs_port).
+     */
     if (src->device == RSS_DEV_FS && dst->device == RSS_DEV_ENC) {
-        *port = src->group;
+        *port = i6c_fs_port(st, src->group);
         *chn = dst->group;
         return RSS_OK;
     }
@@ -430,7 +435,7 @@ static int i6c_bind_collapse(infinity6c_state_t *st, const rss_cell_t *src, cons
         if (dst->group < 0 || dst->group >= I6C_MAX_CHN)
             return RSS_ERR_INVAL;
 
-        st->osd_src_port[dst->group] = src->group;
+        st->osd_src_port[dst->group] = i6c_fs_port(st, src->group);
         *collapsed = true;
         return RSS_OK;
     }

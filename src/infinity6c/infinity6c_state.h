@@ -485,6 +485,14 @@ typedef struct {
     int scl_video_port;
 
     /*
+     * The SCL output port a framesource channel really drives, -1 when it is the
+     * port of the same number (every channel, unless RSS_SUB_SOURCE=port gave a
+     * second video stream a frame-mode port of its own; see
+     * hal_fs_create_channel). Read through i6c_fs_port.
+     */
+    int fs_port_of[I6C_MAX_CHN];
+
+    /*
      * ISP tuning. iq_file is the per-sensor IQ bin found on disk when the
      * pipeline came up, empty if none. A load issued during bring-up does not
      * survive, and arming CUS3A resets the AE envelope over one that has, so the
@@ -651,6 +659,8 @@ int i6c_fs_snapshot_port(infinity6c_state_t *st, int port, unsigned short width,
                          unsigned short height, mi3_pixel_format_t pixfmt);
 int i6c_fs_port_ifc(infinity6c_state_t *st, int port);
 int i6c_fs_enable_port(infinity6c_state_t *st, int port);
+int i6c_fs_disable_port(infinity6c_state_t *st, int port);
+int i6c_fs_port(const infinity6c_state_t *st, int chn);
 void i6c_fs_release_port(infinity6c_state_t *st, int port);
 
 /*

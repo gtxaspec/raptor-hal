@@ -17,6 +17,9 @@
  */
 
 #include "infinity6c_state.h"
+#include "i6c_venc_buf.h"
+
+#include <stdlib.h>
 
 #include <sys/select.h>
 
@@ -71,14 +74,17 @@ static int i6c_enc_codec(rss_codec_t codec, mi3_venc_type_t *out)
  *
  * max* and the plain dimensions are set to the same thing: the max pair sizes
  * the encoder's internal buffers and the plain pair is the picture, and a
- * channel that will not be resized wants them equal. buf_size is the vendor's own
- * rule of thumb, one byte per pixel, which is generous for H.26x and about right
- * for a low-quality JPEG.
+ * channel that will not be resized wants them equal. buf_size is sized by
+ * i6c_venc_buf_size (i6c_venc_buf.h): a quarter of a byte per pixel by default,
+ * not the vendor's one byte, which held 4.81 MiB for a 2592x1944 main.
  */
 static void i6c_enc_fill_attrib(mi3_venc_attr_t *attrib, const rss_video_config_t *cfg,
                                 mi3_venc_type_t codec)
 {
-    unsigned int size = cfg->buf_size ? cfg->buf_size : (unsigned int)cfg->width * cfg->height;
+    unsigned int size =
+        i6c_venc_buf_size(cfg->width, cfg->height, cfg->buf_size,
+                          codec != MI3_VENC_MODTYPE_JPEGE && cfg->rc_mode == RSS_RC_FIXQP,
+                          i6c_venc_buf_div(getenv("RSS_VENC_BUF_DIV")));
 
     memset(attrib, 0, sizeof(*attrib));
     attrib->type = codec;
@@ -561,8 +567,14 @@ int i6c_bind_scl_to_venc(infinity6c_state_t *st, int port, int chn, unsigned int
      * binds VENC(main) -> VENC(this) as a ring, takes no SCL port, and sets no
      * input-source config of its own (the main's ring feeds the whole cascade).
      * JPEG never rings and is handled by the SCL path below.
+     *
+     * Unless the sub's framesource holds a real port: with RSS_SUB_SOURCE=port
+     * (hal_fs_create_channel) it is bound frame-by-frame off that port and
+     * takes the SCL path too.
      */
-    if (enc->device != MI3_VENC_DEV_JPEG && !enc->uses_ring) {
+    if (enc->device != MI3_VENC_DEV_JPEG && !enc->uses_ring &&
+        !(st->fs[port].configured && !st->fs[port].shadow && !st->fs[port].snapshot &&
+          port != st->scl_video_port)) {
         int main_chn = st->enc_ring_chn[i6c_enc_pool_slot(enc->device)];
 
         if (main_chn < 0) {
@@ -944,6 +956,21 @@ int hal_enc_register_channel(void *ctx, int grp, int chn)
     HAL_LOG_INFO("infinity6c: venc chn %d takes SCL port %d for snapshots, %ux%u at %u fps", chn,
                  port, enc->width, enc->height, snap_fps);
 
+    /*
+     * Then put the leg to rest: rvd treats an on-demand JPEG channel as stopped
+     * until a reader comes (rvd_stream_start leaves it unstarted, and its frame
+     * loop calls enc_start and enc_stop around readers), but the bind above has
+     * it receiving and the port producing. Left so, the scaler writes the port
+     * at the sensor rate and MI throws away all but the bind's share of it (see
+     * i6c_fs_disable_port). The bind stays; hal_enc_start enables the port
+     * again, and a channel rvd runs continuously gets that call at stream start.
+     */
+    if (enc->receiving) {
+        st->venc.stop_recv(enc->device, (unsigned int)chn);
+        enc->receiving = false;
+    }
+    i6c_fs_disable_port(st, port);
+
     return RSS_OK;
 }
 
@@ -1240,14 +1267,22 @@ int hal_enc_start(void *ctx, int chn)
         st->sys.get_cur_pts(I6C_SOC_ID, &enc->fresh_from_pts) != 0)
         enc->fresh_from_pts = 0;
 
-    if (enc->receiving)
-        return RSS_OK;
-
-    if ((ret = st->venc.start_recv(enc->device, (unsigned int)chn)) != 0) {
-        HAL_LOG_ERR("MI_VENC_StartRecvPic(chn %d) failed: %d", chn, ret);
-        return RSS_ERR_IO;
+    if (!enc->receiving) {
+        if ((ret = st->venc.start_recv(enc->device, (unsigned int)chn)) != 0) {
+            HAL_LOG_ERR("MI_VENC_StartRecvPic(chn %d) failed: %d", chn, ret);
+            return RSS_ERR_IO;
+        }
+        enc->receiving = true;
     }
-    enc->receiving = true;
+
+    /*
+     * A snapshot channel's port rests while nobody reads (hal_enc_register_channel)
+     * and comes back here, after the consumer is receiving: the order the bind
+     * itself was made in.
+     */
+    if (enc->owns_port && enc->src_port >= 0 &&
+        (ret = i6c_fs_enable_port(st, enc->src_port)) != RSS_OK)
+        return ret;
 
     return RSS_OK;
 }
@@ -1260,6 +1295,11 @@ int hal_enc_stop(void *ctx, int chn)
     I6C_ENTER(ctx, chn, st);
 
     enc = &st->enc[chn];
+
+    /* The producer first, so a snapshot port stops writing before its consumer goes. */
+    if (enc->owns_port && enc->src_port >= 0)
+        i6c_fs_disable_port(st, enc->src_port);
+
     if (!enc->receiving)
         return RSS_OK;
 

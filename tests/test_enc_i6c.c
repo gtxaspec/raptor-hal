@@ -131,6 +131,13 @@ int i6c_fs_enable_port(infinity6c_state_t *st, int port)
     return RSS_OK;
 }
 
+int i6c_fs_disable_port(infinity6c_state_t *st, int port)
+{
+    (void)st;
+    (void)port;
+    return RSS_OK;
+}
+
 void i6c_fs_release_port(infinity6c_state_t *st, int port)
 {
     (void)st;
