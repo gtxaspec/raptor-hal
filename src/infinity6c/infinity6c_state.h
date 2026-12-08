@@ -672,6 +672,13 @@ void i6c_isp_flush_flicker(infinity6c_state_t *st);
 void i6c_isp_forget_knobs(void);
 
 /*
+ * Where hflip and vflip are applied (hal_isp.c): true when RSS_ORIENT_AT is
+ * "sensor" (MI_SNR_SetOrien, the sensor's own mirror and flip), false for the
+ * ISP channel's mirror and flip (unset, or anything else). Read once.
+ */
+bool i6c_orient_at_sensor(void);
+
+/*
  * Bind and unbind an SCL output port to an encoder channel (hal_encoder.c).
  *
  * The port is passed rather than inferred from the channel: they are equal for a

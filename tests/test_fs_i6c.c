@@ -65,6 +65,12 @@ void i6c_isp_flush_knobs(infinity6c_state_t *st)
     (void)st;
 }
 
+/* Orientation in the ISP, the default (RSS_ORIENT_AT unset). */
+bool i6c_orient_at_sensor(void)
+{
+    return false;
+}
+
 /* ================================================================
  * THE SENSOR
  * ================================================================ */

@@ -243,10 +243,22 @@ static int i6c_snr_select(infinity6c_state_t *st, unsigned short width, unsigned
     }
     st->fps = fps;
 
-    /* Orientation belongs to the ISP here; the sensor stays unflipped. */
-    if ((ret = st->snr.set_orien(I6C_DEV_ID(I6C_SNR_PAD), 0, 0)) != 0) {
-        HAL_LOG_ERR("MI_SNR_SetOrien failed: %d", ret);
-        return RSS_ERR_IO;
+    /*
+     * Orientation belongs to the ISP unless the board asks for the sensor
+     * (RSS_ORIENT_AT=sensor, hal_isp.c); then the request held from rvd's
+     * [image] block is written here, and the ISP channel's fields stay zero.
+     */
+    {
+        unsigned char m = 0, f = 0;
+
+        if (i6c_orient_at_sensor()) {
+            m = (unsigned char)(st->isp_mirror_req ? 1 : 0);
+            f = (unsigned char)(st->isp_flip_req ? 1 : 0);
+        }
+        if ((ret = st->snr.set_orien(I6C_DEV_ID(I6C_SNR_PAD), m, f)) != 0) {
+            HAL_LOG_ERR("MI_SNR_SetOrien(%u, %u) failed: %d", m, f, ret);
+            return RSS_ERR_IO;
+        }
     }
 
     if ((ret = st->snr.get_pad_info(I6C_DEV_ID(I6C_SNR_PAD), &st->pad)) != 0) {
@@ -609,8 +621,8 @@ static int i6c_isp_bringup(infinity6c_state_t *st)
      * are how a sub-stream gets its own size, and MI_RGN is how OSD is drawn.
      */
     param.level_3dnr = st->isp_nr3d_req;
-    param.mirror = (char)(st->isp_mirror_req ? 1 : 0);
-    param.flip = (char)(st->isp_flip_req ? 1 : 0);
+    param.mirror = (char)(!i6c_orient_at_sensor() && st->isp_mirror_req ? 1 : 0);
+    param.flip = (char)(!i6c_orient_at_sensor() && st->isp_flip_req ? 1 : 0);
     param.rot = 0;
     /* A sensor already sending YUV needs the demosaic run backwards. */
     param.y2b_enable = st->plane.bayer_id >= MI3_SYS_PIXEL_BAYERID_MAX;
