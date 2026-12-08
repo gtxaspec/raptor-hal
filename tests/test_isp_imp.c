@@ -194,9 +194,11 @@ static void test_caps_never_claim_an_auto_this_family_does_not_have(void)
     for (i = 0; i < sizeof(knobs) / sizeof(knobs[0]); i++) {
         rss_isp_knob_t caps;
 
+        memset(&caps, 0xff, sizeof(caps)); /* every field must be written */
         CHECK(hal_isp_get_knob_caps(NULL, knobs[i], &caps) == RSS_OK, "%s has caps", knobs[i]);
         CHECK(!caps.has_auto, "%s must not claim an auto mode", knobs[i]);
         CHECK(caps.enabled, "%s: IMP has no per-module enable to be false", knobs[i]);
+        CHECK(!caps.overridden, "%s: nothing overrides an IMP knob", knobs[i]);
         CHECK(caps.min <= caps.neutral && caps.neutral <= caps.max, "%s: neutral %d outside %d..%d",
               knobs[i], caps.neutral, caps.min, caps.max);
     }

@@ -1036,6 +1036,7 @@ int hal_isp_get_knob_caps(void *ctx, const char *name, rss_isp_knob_t *caps)
         caps->has_auto = false;
         /* Nor a per-module enable that a tuning file can clear. */
         caps->enabled = true;
+        caps->overridden = false;
         return RSS_OK;
     }
 
