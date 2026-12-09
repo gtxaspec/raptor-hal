@@ -2207,6 +2207,189 @@ static void test_a_one_sided_strength_is_neutral_at_its_floor(void)
     CHECK(caps.neutral == 50, "contrast stays neutral 50, got %d", caps.neutral);
 }
 
+/*
+ * The opt-in AE ceiling (RSS_AE_MAX_SHUTTER_US). MI_ISP_AE_Get/SetExposureLimit
+ * stubbed as one stored block: the tuning's envelope is a 100 us floor and a
+ * 100 ms ceiling, as on the IMX415 board the cap was measured on.
+ */
+static mi3_isp_expo_limit_t g_expo;
+static int g_expo_gets, g_expo_sets;
+static int g_expo_get_ret, g_expo_set_ret;
+
+static int fake_get_expo_limit(unsigned int device, unsigned int channel,
+                               mi3_isp_expo_limit_t *limit)
+{
+    (void)device;
+    (void)channel;
+    g_expo_gets++;
+    if (g_expo_get_ret)
+        return g_expo_get_ret;
+    *limit = g_expo;
+    return 0;
+}
+
+static int fake_set_expo_limit(unsigned int device, unsigned int channel,
+                               mi3_isp_expo_limit_t *limit)
+{
+    (void)device;
+    (void)channel;
+    g_expo_sets++;
+    if (g_expo_set_ret)
+        return g_expo_set_ret;
+    g_expo = *limit;
+    return 0;
+}
+
+/* Run the flush with RSS_AE_MAX_SHUTTER_US as given (NULL unsets it). */
+static void ae_limit_with(infinity6c_state_t *st, const char *us)
+{
+    reset(st);
+    st->isp.get_expo_limit = fake_get_expo_limit;
+    st->isp.set_expo_limit = fake_set_expo_limit;
+
+    memset(&g_expo, 0, sizeof(g_expo));
+    g_expo.min_shutter_us = 100;
+    g_expo.max_shutter_us = 100000;
+    g_expo.min_sensor_gain = 1024;
+    g_expo.max_sensor_gain = 31744;
+    g_expo.min_isp_gain = 1024;
+    g_expo.max_isp_gain = 8192;
+    g_expo_gets = g_expo_sets = 0;
+    g_expo_get_ret = g_expo_set_ret = 0;
+    log_reset();
+
+    if (us)
+        setenv("RSS_AE_MAX_SHUTTER_US", us, 1);
+    else
+        unsetenv("RSS_AE_MAX_SHUTTER_US");
+    i6c_isp_flush_knobs(st);
+    unsetenv("RSS_AE_MAX_SHUTTER_US");
+}
+
+/* Unset, or 0, the tuning's ceiling stands and the AE is not asked. */
+static void test_ae_ceiling_unset_leaves_the_tuning_alone(void)
+{
+    infinity6c_state_t st;
+
+    ae_limit_with(&st, NULL);
+    CHECK(g_expo_gets == 0 && g_expo_sets == 0, "unset: AE asked %d, set %d", g_expo_gets,
+          g_expo_sets);
+    ae_limit_with(&st, "0");
+    CHECK(g_expo_gets == 0 && g_expo_sets == 0, "0: AE asked %d, set %d", g_expo_gets, g_expo_sets);
+    CHECK(g_expo.max_shutter_us == 100000, "the tuning's ceiling moved to %u",
+          g_expo.max_shutter_us);
+}
+
+/* Set below the tuning's ceiling: the ceiling comes down, and nothing else in the block moves. */
+static void test_ae_ceiling_lowers_only_the_max_shutter(void)
+{
+    infinity6c_state_t st;
+
+    ae_limit_with(&st, "33333");
+    CHECK(g_expo_sets == 1, "set %d times, want 1", g_expo_sets);
+    CHECK(g_expo.max_shutter_us == 33333, "ceiling %u, want 33333", g_expo.max_shutter_us);
+    CHECK(g_expo.min_shutter_us == 100, "the floor moved to %u", g_expo.min_shutter_us);
+    CHECK(g_expo.max_sensor_gain == 31744 && g_expo.max_isp_gain == 8192 &&
+              g_expo.min_sensor_gain == 1024 && g_expo.min_isp_gain == 1024,
+          "the gains moved: sensor %u..%u isp %u..%u", g_expo.min_sensor_gain,
+          g_expo.max_sensor_gain, g_expo.min_isp_gain, g_expo.max_isp_gain);
+    CHECK(strstr(g_log, "AE max shutter 33333 us (the tuning's 100000 us") != NULL,
+          "the cap is not logged:\n%s", g_log);
+}
+
+/* Never below the tuning's minimum: a ceiling under the floor becomes the floor. */
+static void test_ae_ceiling_never_goes_below_the_tunings_minimum(void)
+{
+    infinity6c_state_t st;
+
+    ae_limit_with(&st, "50");
+    CHECK(g_expo_sets == 1, "set %d times, want 1", g_expo_sets);
+    CHECK(g_expo.max_shutter_us == 100, "ceiling %u, want the tuning's floor 100",
+          g_expo.max_shutter_us);
+    CHECK(g_expo.min_shutter_us == 100, "the floor moved to %u", g_expo.min_shutter_us);
+}
+
+/* Never raises the tuning's maximum: at or above it, nothing is written. */
+static void test_ae_ceiling_never_raises_the_tunings_maximum(void)
+{
+    static const char *const at_or_above[] = {"100000", "200000", "1000000"};
+    infinity6c_state_t st;
+    size_t i;
+
+    for (i = 0; i < sizeof(at_or_above) / sizeof(at_or_above[0]); i++) {
+        ae_limit_with(&st, at_or_above[i]);
+        CHECK(g_expo_gets == 1, "%s: AE asked %d times, want 1", at_or_above[i], g_expo_gets);
+        CHECK(g_expo_sets == 0, "%s: set %d times, want 0", at_or_above[i], g_expo_sets);
+        CHECK(g_expo.max_shutter_us == 100000, "%s: ceiling %u, want the tuning's 100000",
+              at_or_above[i], g_expo.max_shutter_us);
+        CHECK(strstr(g_log, "is already lower") != NULL, "%s: not said:\n%s", at_or_above[i],
+              g_log);
+    }
+}
+
+/* A value that is not a whole number of microseconds up to 1 s is ignored, and said to be. */
+static void test_ae_ceiling_ignores_a_malformed_value(void)
+{
+    static const char *const bad[] = {"33ms", "abc", "-1", "1000001", "33333 "};
+    infinity6c_state_t st;
+    size_t i;
+
+    for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        ae_limit_with(&st, bad[i]);
+        CHECK(g_expo_gets == 0 && g_expo_sets == 0, "\"%s\": AE asked %d, set %d", bad[i],
+              g_expo_gets, g_expo_sets);
+        CHECK(strstr(g_log, "RSS_AE_MAX_SHUTTER_US") && strstr(g_log, "ignored"),
+              "\"%s\": not said:\n%s", bad[i], g_log);
+    }
+}
+
+/* An AE that refuses either call, or a library without them, leaves the ceiling as it was. */
+static void test_ae_ceiling_survives_a_refusing_ae(void)
+{
+    infinity6c_state_t st;
+
+    reset(&st);
+    g_expo_get_ret = -1;
+    st.isp.get_expo_limit = fake_get_expo_limit;
+    st.isp.set_expo_limit = fake_set_expo_limit;
+    g_expo_gets = g_expo_sets = 0;
+    g_expo.max_shutter_us = 100000;
+    log_reset();
+    setenv("RSS_AE_MAX_SHUTTER_US", "33333", 1);
+    i6c_isp_flush_knobs(&st);
+    CHECK(g_expo_sets == 0, "a failed Get must not be followed by a Set");
+    CHECK(strstr(g_log, "GetExposureLimit failed") != NULL, "not said:\n%s", g_log);
+
+    g_expo_get_ret = 0;
+    g_expo_set_ret = -1;
+    log_reset();
+    i6c_isp_flush_knobs(&st);
+    CHECK(strstr(g_log, "SetExposureLimit failed") != NULL, "not said:\n%s", g_log);
+    CHECK(!strstr(g_log, "AE max shutter 33333"), "a refused cap was logged as set:\n%s", g_log);
+    g_expo_set_ret = 0;
+
+    st.isp.get_expo_limit = NULL;
+    log_reset();
+    i6c_isp_flush_knobs(&st);
+    CHECK(strstr(g_log, "AE max shutter not set") != NULL, "not said:\n%s", g_log);
+    unsetenv("RSS_AE_MAX_SHUTTER_US");
+}
+
+/* Every flush applies it again: a tuning reload resets the AE limits. */
+static void test_ae_ceiling_is_applied_again_after_a_reload(void)
+{
+    infinity6c_state_t st;
+
+    ae_limit_with(&st, "33333");
+    g_expo.max_shutter_us = 100000; /* the reload puts the tuning's back */
+    setenv("RSS_AE_MAX_SHUTTER_US", "33333", 1);
+    i6c_isp_flush_knobs(&st);
+    unsetenv("RSS_AE_MAX_SHUTTER_US");
+    CHECK(g_expo_sets == 2, "set %d times over two flushes, want 2", g_expo_sets);
+    CHECK(g_expo.max_shutter_us == 33333, "ceiling %u after the reload, want 33333",
+          g_expo.max_shutter_us);
+}
+
 int main(void)
 {
     test_reporting_does_not_cache_the_sensors_answer();
@@ -2259,6 +2442,14 @@ int main(void)
     test_the_preset_override_is_reported();
     test_without_the_preset_the_knobs_are_not_overridden();
     test_saturation_is_published_with_the_other_two();
+
+    test_ae_ceiling_unset_leaves_the_tuning_alone();
+    test_ae_ceiling_lowers_only_the_max_shutter();
+    test_ae_ceiling_never_goes_below_the_tunings_minimum();
+    test_ae_ceiling_never_raises_the_tunings_maximum();
+    test_ae_ceiling_ignores_a_malformed_value();
+    test_ae_ceiling_survives_a_refusing_ae();
+    test_ae_ceiling_is_applied_again_after_a_reload();
 
     if (failures) {
         printf("test_isp_i6c: %d failure(s)\n", failures);
