@@ -306,7 +306,8 @@ static void test_ring_takes_4_2_and_1(void)
 /* Anything else is the default, with a warning naming the value; never a division by it. */
 static void test_ring_refuses_other_values(void)
 {
-    static const char *const bad[] = {"0", "3", "8", "-2", "", "half"};
+    static const char *const bad[] = {"0",    "3",  "8",  "-2", "",
+                                      "half", "2x", "02", " 2", "99999999999999999999"};
     size_t i;
 
     for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
