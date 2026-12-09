@@ -65,10 +65,12 @@ void i6c_isp_flush_knobs(infinity6c_state_t *st)
     (void)st;
 }
 
-/* Orientation in the ISP, the default (RSS_ORIENT_AT unset). */
+/* Orientation in the ISP, the default (RSS_ORIENT_AT unset), unless a case says otherwise. */
+static bool g_orient_at_sensor;
+
 bool i6c_orient_at_sensor(void)
 {
-    return false;
+    return g_orient_at_sensor;
 }
 
 /* ================================================================
@@ -119,11 +121,14 @@ static int snr_set_fps(unsigned int pad, unsigned int fps)
     return 0;
 }
 
+static int g_orien_m = -1;
+static int g_orien_f = -1;
+
 static int snr_set_orien(unsigned int pad, unsigned char mirror, unsigned char flip)
 {
     (void)pad;
-    (void)mirror;
-    (void)flip;
+    g_orien_m = mirror;
+    g_orien_f = flip;
     return 0;
 }
 
@@ -168,9 +173,46 @@ static infinity6c_state_t *state(int mode)
 
     g_set_res = -1;
     g_set_fps = -1;
+    g_orien_m = -1;
+    g_orien_f = -1;
+    g_orient_at_sensor = false;
     g_log_len = 0;
     g_log[0] = '\0';
     return &st;
+}
+
+/* ================================================================
+ * ORIENTATION AT BRING-UP
+ * ================================================================ */
+
+/* In the ISP (the default), the sensor is brought up unflipped whatever is asked. */
+static void test_bringup_leaves_the_sensor_unflipped_by_default(void)
+{
+    infinity6c_state_t *st = state(-1);
+
+    st->isp_mirror_req = 1;
+    st->isp_flip_req = 1;
+    CHECK(i6c_snr_select(st, 1920, 1080, 60) == RSS_OK, "select failed");
+    CHECK(g_orien_m == 0 && g_orien_f == 0, "SetOrien(%d, %d), want (0, 0)", g_orien_m, g_orien_f);
+}
+
+/* At the sensor (RSS_ORIENT_AT=sensor), the request held from rvd's [image] block is written. */
+static void test_bringup_writes_the_held_request_at_the_sensor(void)
+{
+    infinity6c_state_t *st = state(-1);
+
+    g_orient_at_sensor = true;
+    st->isp_mirror_req = 0;
+    st->isp_flip_req = 1;
+    CHECK(i6c_snr_select(st, 1920, 1080, 60) == RSS_OK, "select failed");
+    CHECK(g_orien_m == 0 && g_orien_f == 1, "SetOrien(%d, %d), want (0, 1)", g_orien_m, g_orien_f);
+
+    st = state(-1);
+    g_orient_at_sensor = true;
+    st->isp_mirror_req = 1;
+    st->isp_flip_req = 1;
+    CHECK(i6c_snr_select(st, 1920, 1080, 60) == RSS_OK, "select failed");
+    CHECK(g_orien_m == 1 && g_orien_f == 1, "SetOrien(%d, %d), want (1, 1)", g_orien_m, g_orien_f);
 }
 
 /* ================================================================
@@ -246,6 +288,9 @@ static void test_named_out_of_range_falls_back_to_the_search(void)
 
 int main(void)
 {
+    test_bringup_leaves_the_sensor_unflipped_by_default();
+    test_bringup_writes_the_held_request_at_the_sensor();
+
     test_unnamed_takes_the_first_that_covers();
     test_named_takes_the_later_equal_mode();
     test_mode_zero_is_a_mode();

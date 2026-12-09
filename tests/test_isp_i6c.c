@@ -14,6 +14,8 @@
 #include <assert.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 /*
  * A real (silent) logger rather than NULL: HAL_LOG_* call through this without a
@@ -485,6 +487,159 @@ static void test_reporting_falls_back_to_the_configured_rate(void)
     st.fps = 0;
     st.snr_fps_req = 0;
     CHECK(hal_isp_get_sensor_fps(c, &num, &den) == RSS_ERR_BUSY, "an unknown rate is BUSY");
+}
+
+/* ================================================================
+ * ORIENTATION: the ISP channel, or the sensor (RSS_ORIENT_AT=sensor)
+ * ================================================================ */
+
+/*
+ * i6c_orient_at_sensor reads RSS_ORIENT_AT once per process, as rvd does, so
+ * each setting runs in a child of its own with the variable as given.
+ */
+static void in_child(void (*fn)(void), const char *orient_at)
+{
+    pid_t pid;
+    int status = 0;
+
+    fflush(stdout);
+    pid = fork();
+    if (pid == 0) {
+        if (orient_at)
+            setenv("RSS_ORIENT_AT", orient_at, 1);
+        else
+            unsetenv("RSS_ORIENT_AT");
+        failures = 0;
+        fn();
+        fflush(stdout);
+        _exit(failures ? 1 : 0);
+    }
+    CHECK(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+              WEXITSTATUS(status) == 0,
+          "RSS_ORIENT_AT=%s: the cases above failed (status %#x)",
+          orient_at ? orient_at : "(unset)", status);
+}
+
+static int g_orien_calls, g_orien_ret;
+static unsigned char g_orien_m, g_orien_f;
+static int g_chn_gets, g_chn_sets;
+static mi3_isp_chn_param_t g_chn;
+
+static int fake_set_orien(unsigned int pad, unsigned char mirror, unsigned char flip)
+{
+    (void)pad;
+    g_orien_calls++;
+    if (g_orien_ret)
+        return g_orien_ret;
+    g_orien_m = mirror;
+    g_orien_f = flip;
+    return 0;
+}
+
+static int fake_get_chn_param(unsigned int device, unsigned int channel,
+                              mi3_isp_chn_param_t *config)
+{
+    (void)device;
+    (void)channel;
+    g_chn_gets++;
+    *config = g_chn;
+    return 0;
+}
+
+static int fake_set_chn_param(unsigned int device, unsigned int channel,
+                              mi3_isp_chn_param_t *config)
+{
+    (void)device;
+    (void)channel;
+    g_chn_sets++;
+    g_chn = *config;
+    return 0;
+}
+
+static void orient_arm(rss_hal_ctx_t *ctx, infinity6c_state_t *st)
+{
+    reset(st);
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->platform = st;
+    st->pipeline_up = true;
+    st->snr.set_orien = fake_set_orien;
+    st->isp.get_chn_param = fake_get_chn_param;
+    st->isp.set_chn_param = fake_set_chn_param;
+    memset(&g_chn, 0, sizeof(g_chn));
+    g_orien_calls = g_orien_ret = 0;
+    g_orien_m = g_orien_f = 0;
+    g_chn_gets = g_chn_sets = 0;
+}
+
+/* Unset, or any other value: hflip and vflip go to the ISP channel, the sensor is not touched. */
+static void orient_cases_isp(void)
+{
+    rss_hal_ctx_t ctx;
+    infinity6c_state_t st;
+    int h = -1, v = -1;
+
+    orient_arm(&ctx, &st);
+    CHECK(!i6c_orient_at_sensor(), "the ISP path is the default");
+    CHECK(hal_isp_set_hflip(&ctx, 1) == RSS_OK, "set_hflip failed");
+    CHECK(hal_isp_set_vflip(&ctx, 1) == RSS_OK, "set_vflip failed");
+    CHECK(g_chn_sets == 2 && g_chn.mirror == 1 && g_chn.flip == 1,
+          "ISP channel: %d sets, mirror %d flip %d", g_chn_sets, g_chn.mirror, g_chn.flip);
+    CHECK(g_orien_calls == 0, "the sensor was written %d times", g_orien_calls);
+    CHECK(hal_isp_get_hvflip(&ctx, &h, &v) == RSS_OK && h == 1 && v == 1, "read back %d %d", h, v);
+    CHECK(g_chn_gets > 0, "the ISP channel is what is read back");
+}
+
+/* RSS_ORIENT_AT=sensor: a live request goes to MI_SNR_SetOrien, the ISP channel's fields stay 0. */
+static void orient_cases_sensor(void)
+{
+    rss_hal_ctx_t ctx;
+    infinity6c_state_t st;
+    int h = -1, v = -1, gets;
+
+    orient_arm(&ctx, &st);
+    log_reset();
+    CHECK(i6c_orient_at_sensor(), "RSS_ORIENT_AT=sensor must select the sensor");
+    CHECK(strstr(g_log, "orientation at the sensor") != NULL, "not said:\n%s", g_log);
+
+    CHECK(hal_isp_set_hflip(&ctx, 1) == RSS_OK, "set_hflip failed");
+    CHECK(g_orien_calls == 1 && g_orien_m == 1 && g_orien_f == 0,
+          "SetOrien x%d (%u, %u), want (1, 0)", g_orien_calls, g_orien_m, g_orien_f);
+    CHECK(hal_isp_set_vflip(&ctx, 1) == RSS_OK, "set_vflip failed");
+    CHECK(g_orien_calls == 2 && g_orien_m == 1 && g_orien_f == 1,
+          "SetOrien x%d (%u, %u), want (1, 1)", g_orien_calls, g_orien_m, g_orien_f);
+    CHECK(g_chn_sets == 0, "the ISP channel was written %d times", g_chn_sets);
+    CHECK(ctx.hflip_state[0] == 1 && ctx.vflip_state[0] == 1, "state %d %d", ctx.hflip_state[0],
+          ctx.vflip_state[0]);
+
+    /* Read back from the request: MI_SNR_GetOrien answers from the mode table. */
+    gets = g_chn_gets;
+    CHECK(hal_isp_get_hvflip(&ctx, &h, &v) == RSS_OK && h == 1 && v == 1, "read back %d %d", h, v);
+    CHECK(g_chn_gets == gets, "the ISP channel was asked at the sensor");
+
+    /* A sensor that refuses: an error, and the request is rolled back. */
+    g_orien_ret = -1;
+    CHECK(hal_isp_set_hflip(&ctx, 0) == RSS_ERR_IO, "a refused SetOrien must fail");
+    CHECK(st.isp_mirror_req == 1 && ctx.hflip_state[0] == 1, "a refused flip was kept");
+    g_orien_ret = 0;
+
+    /* Before bring-up the request is held for i6c_snr_select, not written. */
+    orient_arm(&ctx, &st);
+    st.pipeline_up = false;
+    CHECK(hal_isp_set_vflip(&ctx, 1) == RSS_OK, "a held request must succeed");
+    CHECK(g_orien_calls == 0, "the sensor was written before bring-up");
+    CHECK(st.isp_flip_req == 1, "the request was not held");
+}
+
+static void test_orientation_goes_to_the_isp_by_default(void)
+{
+    in_child(orient_cases_isp, NULL);
+    in_child(orient_cases_isp, "isp");
+    in_child(orient_cases_isp, "Sensor");
+}
+
+static void test_orientation_at_the_sensor(void)
+{
+    in_child(orient_cases_sensor, "sensor");
 }
 
 /* ================================================================
@@ -2211,6 +2366,9 @@ int main(void)
 {
     test_reporting_does_not_cache_the_sensors_answer();
     test_reporting_falls_back_to_the_configured_rate();
+
+    test_orientation_goes_to_the_isp_by_default();
+    test_orientation_at_the_sensor();
 
     test_a_vector_knob_scales_every_field_about_its_own_baseline();
     test_neutral_returns_a_vector_row_to_auto_untouched();
