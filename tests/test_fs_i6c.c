@@ -4,7 +4,8 @@
  * Same construction as testest_isp_i6c.c and testest_enc_i6c.c: the real translation unit is
  * included rather than copied, and MI is stubbed through the function pointers in
  * infinity6c_state_t. Only the sensor's are filled in; i6c_snr_select touches
- * nothing else.
+ * nothing else. The SCL ring cases fill in MI_SYS's pool call, all
+ * i6c_pool_configure makes.
  *
  * The stub sensor publishes the list the IMX335 driver for this family does, in
  * its order, because that list is the case the named mode exists for: modes 3 and
@@ -238,6 +239,96 @@ static void test_named_out_of_range_falls_back_to_the_search(void)
     CHECK(strstr(g_log, "has modes 0-6") != NULL, "no warning:\n%s", g_log);
 }
 
+/* ================================================================
+ * THE SCL RING (RSS_SCL_RING_DIV)
+ * ================================================================ */
+
+static int g_pool_ret;
+static int g_pool_calls;
+static unsigned int g_ring_line;
+
+static int sys_config_pool(unsigned short soc_id, mi3_pool_config_t *config)
+{
+    (void)soc_id;
+    g_pool_calls++;
+    g_ring_line = config->config.pre_dev_priv_ring_pool_config.ring_line;
+    return g_pool_ret;
+}
+
+/* Configure the ring of a 1440-line frame with RSS_SCL_RING_DIV as given; NULL unsets it. */
+static int ring_for(const char *div)
+{
+    infinity6c_state_t *st = state(-1);
+    int ret;
+
+    if (div)
+        setenv("RSS_SCL_RING_DIV", div, 1);
+    else
+        unsetenv("RSS_SCL_RING_DIV");
+    st->sys.config_pool = sys_config_pool;
+    st->plane.cap_rect.width = 2560;
+    st->plane.cap_rect.height = 1440;
+    g_pool_calls = 0;
+    g_ring_line = 0;
+
+    ret = i6c_pool_configure(st);
+    unsetenv("RSS_SCL_RING_DIV");
+    return ret;
+}
+
+/* Unset is the quarter frame the backend always used, and it says nothing about the variable. */
+static void test_ring_default_is_a_quarter(void)
+{
+    CHECK(ring_for(NULL) == RSS_OK, "configure failed");
+    CHECK(g_pool_calls == 1, "pool configured %d times, want 1", g_pool_calls);
+    CHECK(g_ring_line == 360, "ring %u lines, want 360", g_ring_line);
+    CHECK(!strstr(g_log, "RSS_SCL_RING_DIV"), "unset warned:\n%s", g_log);
+    CHECK(strstr(g_log, "SCL ring 360 of 1440 lines") != NULL, "depth not logged:\n%s", g_log);
+}
+
+/* The three depths it takes: a quarter, a half and a whole frame. */
+static void test_ring_takes_4_2_and_1(void)
+{
+    static const struct {
+        const char *div;
+        unsigned int lines;
+    } cases[] = {{"4", 360}, {"2", 720}, {"1", 1440}};
+    size_t i;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        CHECK(ring_for(cases[i].div) == RSS_OK, "div %s: configure failed", cases[i].div);
+        CHECK(g_ring_line == cases[i].lines, "div %s: ring %u lines, want %u", cases[i].div,
+              g_ring_line, cases[i].lines);
+        CHECK(!strstr(g_log, "is not 1, 2 or 4"), "div %s warned:\n%s", cases[i].div, g_log);
+    }
+}
+
+/* Anything else is the default, with a warning naming the value; never a division by it. */
+static void test_ring_refuses_other_values(void)
+{
+    static const char *const bad[] = {"0", "3", "8", "-2", "", "half"};
+    size_t i;
+
+    for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        char want[64];
+
+        CHECK(ring_for(bad[i]) == RSS_OK, "\"%s\": configure failed", bad[i]);
+        CHECK(g_ring_line == 360, "\"%s\": ring %u lines, want the default 360", bad[i],
+              g_ring_line);
+        snprintf(want, sizeof(want), "RSS_SCL_RING_DIV=%s is not 1, 2 or 4", bad[i]);
+        CHECK(strstr(g_log, want) != NULL, "\"%s\": no warning:\n%s", bad[i], g_log);
+    }
+}
+
+/* A pool MI refuses is an I/O error, and no depth is claimed for it. */
+static void test_ring_pool_failure_is_reported(void)
+{
+    g_pool_ret = -1;
+    CHECK(ring_for("2") == RSS_ERR_IO, "a refused pool must fail the configure");
+    g_pool_ret = 0;
+    CHECK(!strstr(g_log, "SCL ring 720"), "a refused pool logged a depth:\n%s", g_log);
+}
+
 int main(void)
 {
     test_unnamed_takes_the_first_that_covers();
@@ -246,6 +337,10 @@ int main(void)
     test_named_rate_is_clamped();
     test_named_too_small_falls_back_to_the_search();
     test_named_out_of_range_falls_back_to_the_search();
+    test_ring_default_is_a_quarter();
+    test_ring_takes_4_2_and_1();
+    test_ring_refuses_other_values();
+    test_ring_pool_failure_is_reported();
 
     if (failures) {
         printf("test_fs_i6c: %d failure(s)\n", failures);
