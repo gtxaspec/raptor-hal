@@ -289,13 +289,13 @@ static int i6c_snr_select(infinity6c_state_t *st, unsigned short width, unsigned
 static unsigned int i6c_scl_ring_div(void)
 {
     const char *env = getenv("RSS_SCL_RING_DIV");
-    int div = env ? atoi(env) : 4;
 
-    if (div != 1 && div != 2 && div != 4) {
-        HAL_LOG_WARN("infinity6c: RSS_SCL_RING_DIV=%s is not 1, 2 or 4 -- using 4", env);
-        div = 4;
-    }
-    return (unsigned int)div;
+    if (!env)
+        return 4;
+    if (env[0] && !env[1] && (env[0] == '1' || env[0] == '2' || env[0] == '4'))
+        return (unsigned int)(env[0] - '0');
+    HAL_LOG_WARN("infinity6c: RSS_SCL_RING_DIV=%s is not 1, 2 or 4 -- using 4", env);
+    return 4;
 }
 
 /*
