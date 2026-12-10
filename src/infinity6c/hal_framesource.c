@@ -1398,6 +1398,15 @@ int hal_fs_enable_channel(void *ctx, int chn)
     if (!st->fs[port].configured)
         return RSS_ERR_INVAL;
 
+    /*
+     * As in hal_fs_disable_channel: the port at this index is a snapshot
+     * channel's, and this framesource channel is a cascade sub with no port.
+     * Starting the sub must not start the snapshot port, which rests until its
+     * first reader enables it through i6c_fs_enable_port.
+     */
+    if (st->fs[port].snapshot)
+        return RSS_OK;
+
     return i6c_fs_enable_port(st, port);
 }
 

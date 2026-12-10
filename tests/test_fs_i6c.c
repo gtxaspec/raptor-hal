@@ -238,6 +238,66 @@ static void test_named_out_of_range_falls_back_to_the_search(void)
     CHECK(strstr(g_log, "has modes 0-6") != NULL, "no warning:\n%s", g_log);
 }
 
+/* ================================================================
+ * A snapshot port at rest on a cascade sub's index
+ * ================================================================ */
+
+static int g_port_enables;
+
+static int fake_scl_enable_port(unsigned int device, unsigned int channel, unsigned int port)
+{
+    (void)device;
+    (void)channel;
+    (void)port;
+    g_port_enables++;
+    return 0;
+}
+
+static int fake_set_output_depth(unsigned short soc_id, mi3_chn_port_t *port, unsigned int user,
+                                 unsigned int buf)
+{
+    (void)soc_id;
+    (void)port;
+    (void)user;
+    (void)buf;
+    return 0;
+}
+
+/*
+ * The cascade sub (framesource channel 1) has no scaler port of its own, so a
+ * JPEG channel that needs a full-resolution snapshot port takes index 1. When
+ * the sub's stream starts, rvd enables framesource channel 1; that call must
+ * leave the snapshot port at rest, as the disable side already does. Before,
+ * it turned the port on and it ran at the full frame rate, nearly every frame
+ * discarded, until a first snapshot had come and gone (an N803, 2026-12-09:
+ * 791 of 803 frames discarded at 3840x2160).
+ */
+static void test_starting_a_cascade_sub_leaves_its_snapshot_port_at_rest(void)
+{
+    static infinity6c_state_t st;
+    rss_hal_ctx_t hal;
+    int i;
+
+    memset(&st, 0, sizeof(st));
+    memset(&hal, 0, sizeof(hal));
+    hal.platform = &st;
+    for (i = 0; i < I6C_MAX_CHN; i++)
+        st.fs_port_of[i] = -1;
+    st.scl.enable_port = fake_scl_enable_port;
+    st.sys.set_output_depth = fake_set_output_depth;
+    st.fs[1].configured = true;
+    st.fs[1].shadow = true;
+    st.fs[1].snapshot = true;
+    g_port_enables = 0;
+
+    CHECK(hal_fs_enable_channel(&hal, 1) == RSS_OK, "starting the sub succeeds");
+    CHECK(g_port_enables == 0, "and does not enable the snapshot port (%d calls)", g_port_enables);
+    CHECK(!st.fs[1].enabled, "which stays at rest");
+
+    CHECK(i6c_fs_enable_port(&st, 1) == RSS_OK, "a snapshot reader enables it");
+    CHECK(g_port_enables == 1 && st.fs[1].enabled, "and then it runs (%d calls)", g_port_enables);
+}
+
 int main(void)
 {
     test_unnamed_takes_the_first_that_covers();
@@ -246,6 +306,7 @@ int main(void)
     test_named_rate_is_clamped();
     test_named_too_small_falls_back_to_the_search();
     test_named_out_of_range_falls_back_to_the_search();
+    test_starting_a_cascade_sub_leaves_its_snapshot_port_at_rest();
 
     if (failures) {
         printf("test_fs_i6c: %d failure(s)\n", failures);
