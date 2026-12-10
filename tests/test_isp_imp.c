@@ -7,10 +7,11 @@
  * T-series part. This suite holds the setters to the caps they publish.
  *
  * Includes the real translation unit rather than a copy, so what is tested is
- * what ships. Built for T31, which is the middle generation: scalar SDK args,
- * no IMPVI_NUM. The guard being tested sits above the #ifdef that chooses
- * between generations, so one build covers all of them for this claim -- and
- * the ARM build compiles the file for each of the ten platforms anyway.
+ * what ships. Built twice: for T31, the middle generation (scalar SDK args, no
+ * IMPVI_NUM, every knob settable), and for T41, the newest (IMPVI_NUM, and seven
+ * of the knobs have no setter at all). The auto guard sits above the #ifdef that
+ * chooses between generations; the caps follow each platform's setters, which
+ * is why the second build exists.
  *
  * libimp is not here and is not needed: see imp_stubs.c, which all but one
  * vendor entry point resolves to and which aborts if a test ever reaches one.
@@ -18,7 +19,9 @@
  * here is that a legal value still arrives.
  */
 
+#if !defined(PLATFORM_T41)
 #define PLATFORM_T31 1
+#endif
 #define HAL_MODULE_VIDEO 1
 
 #include "hal_isp.c"
@@ -28,10 +31,21 @@
 
 /*
  * hal_caps.c is not part of this suite -- it is a table of per-SoC constants
- * with no logic to test -- but hal_isp.c declares the symbol, so the link needs
- * one. Zeroed: nothing below reads it.
+ * with no logic to test -- but hal_isp.c reads it, so the flags the setters and
+ * the caps check are copied here from each platform's row: all five on T31,
+ * none on T41.
  */
+#if defined(PLATFORM_T41)
 const rss_hal_caps_t g_hal_caps;
+#else
+const rss_hal_caps_t g_hal_caps = {
+    .has_sinter = true,
+    .has_temper = true,
+    .has_dpc = true,
+    .has_drc = true,
+    .has_defog = true,
+};
+#endif
 
 /* The HAL's logging indirection, which libraptor_hal normally provides. Silent:
  * these tests drive refusal paths on purpose and the noise would bury them. */
@@ -55,20 +69,37 @@ rss_hal_log_func_t rss_hal_log_fn = quiet_log;
  * through, and that cannot be shown by a call that never arrives. So this one
  * records what it was handed.
  *
- * The prototype is T31's -- Gen2, a scalar unsigned char -- and has to match
- * the header, which this translation unit does include.
+ * The prototype has to match the header, which this translation unit does
+ * include: T31's is Gen2, a scalar unsigned char; T41's takes the sensor and a
+ * pointer.
  */
 static int g_bright_calls;
 static unsigned char g_bright_last;
 
+#if defined(PLATFORM_T41)
+int32_t IMP_ISP_Tuning_SetBrightness(IMPVI_NUM num, unsigned char *bright)
+{
+    (void)num;
+    g_bright_calls++;
+    g_bright_last = *bright;
+    return 0;
+}
+#else
 int IMP_ISP_Tuning_SetBrightness(unsigned char bright)
 {
     g_bright_calls++;
     g_bright_last = bright;
     return 0;
 }
+#endif
 
 static int failures;
+
+#if defined(PLATFORM_T41)
+#define TEST_PLATFORM "T41"
+#else
+#define TEST_PLATFORM "T31"
+#endif
 
 #define CHECK(cond, fmt, ...)                                                                      \
     do {                                                                                           \
@@ -195,12 +226,57 @@ static void test_caps_never_claim_an_auto_this_family_does_not_have(void)
         rss_isp_knob_t caps;
 
         memset(&caps, 0xff, sizeof(caps)); /* every field must be written */
-        CHECK(hal_isp_get_knob_caps(NULL, knobs[i], &caps) == RSS_OK, "%s has caps", knobs[i]);
+        if (hal_isp_get_knob_caps(NULL, knobs[i], &caps) != RSS_OK)
+            continue; /* not settable here: test_caps_follow_the_setters */
         CHECK(!caps.has_auto, "%s must not claim an auto mode", knobs[i]);
         CHECK(caps.enabled, "%s: IMP has no per-module enable to be false", knobs[i]);
         CHECK(!caps.overridden, "%s: nothing overrides an IMP knob", knobs[i]);
         CHECK(caps.min <= caps.neutral && caps.neutral <= caps.max, "%s: neutral %d outside %d..%d",
               knobs[i], caps.neutral, caps.min, caps.max);
+    }
+}
+
+/*
+ * The caps and the setters are the same fact stated twice: a knob whose setter
+ * answers NOTSUP on this platform has no caps, and a knob with caps has a setter.
+ * On T41 the seven below have no setter (IMP sets denoising, DPC, DRC, defog
+ * and the backlight through SetModule_Ratio and the advanced attrs instead), so
+ * a client must not be offered them; on T31 every knob is settable.
+ *
+ * Driven with a legal value: on T41 the setter must refuse before the SDK (a
+ * stub reached would abort), and on T31 only the caps are asked, because a legal
+ * value there would reach the SDK.
+ */
+static void test_caps_follow_the_setters(void)
+{
+    static const struct {
+        const char *name;
+        int (*set)(void *, int);
+    } knobs[] = {
+        {"sinter", hal_isp_set_sinter_strength},
+        {"temper", hal_isp_set_temper_strength},
+        {"dpc_strength", hal_isp_set_dpc_strength},
+        {"drc_strength", hal_isp_set_drc_strength},
+        {"defog_strength", hal_isp_set_defog_strength},
+        {"highlight_depress", hal_isp_set_highlight_depress},
+        {"backlight_comp", hal_isp_set_backlight_comp},
+    };
+    static const char *const always[] = {"brightness", "contrast", "saturation", "sharpness",
+                                         "hue"};
+    size_t i;
+    rss_isp_knob_t caps;
+
+    for (i = 0; i < sizeof(always) / sizeof(always[0]); i++)
+        CHECK(hal_isp_get_knob_caps(NULL, always[i], &caps) == RSS_OK, "%s has caps", always[i]);
+
+    for (i = 0; i < sizeof(knobs) / sizeof(knobs[0]); i++) {
+        int got = hal_isp_get_knob_caps(NULL, knobs[i].name, &caps);
+#if defined(PLATFORM_T41)
+        CHECK(knobs[i].set(NULL, 1) == RSS_ERR_NOTSUP, "%s: T41 has no setter", knobs[i].name);
+        CHECK(got == RSS_ERR_NOTSUP, "%s: no setter, so no caps (got %d)", knobs[i].name, got);
+#else
+        CHECK(got == RSS_OK, "%s: T31 sets it, so it has caps (got %d)", knobs[i].name, got);
+#endif
     }
 }
 
@@ -232,6 +308,10 @@ static void test_the_strengths_whose_neutral_is_off(void)
 {
     rss_isp_knob_t caps;
 
+#if defined(PLATFORM_T41)
+    return; /* neither is settable on T41: test_caps_follow_the_setters */
+#endif
+
     CHECK(hal_isp_get_knob_caps(NULL, "highlight_depress", &caps) == RSS_OK, "caps");
     CHECK(caps.neutral == 0, "highlight_depress is off at neutral, got %d", caps.neutral);
 
@@ -247,13 +327,14 @@ int main(void)
     test_only_the_sentinel_is_refused();
     test_a_legal_value_still_reaches_the_sdk();
     test_caps_never_claim_an_auto_this_family_does_not_have();
+    test_caps_follow_the_setters();
     test_an_undescribed_knob_says_so();
     test_the_strengths_whose_neutral_is_off();
 
     if (failures) {
-        printf("test_isp_imp: %d failure(s)\n", failures);
+        printf("test_isp_imp (%s): %d failure(s)\n", TEST_PLATFORM, failures);
         return 1;
     }
-    printf("test_isp_imp: ok\n");
+    printf("test_isp_imp (%s): ok\n", TEST_PLATFORM);
     return 0;
 }

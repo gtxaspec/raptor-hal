@@ -43,13 +43,21 @@ test_isp_imp: test_isp_imp.c imp_stubs.c ../src/hal_isp.c ../src/hal_mode.c ../s
 		-DHAL_MODULE_VIDEO=1 -I../include -I../src -I$(IMP_HEADERS) -I$(IMP_HEADERS)/imp \
 		-o $@ test_isp_imp.c imp_stubs.c ../src/hal_mode.c $(LDFLAGS)
 
-test: tests $(RC_BINS) test_nna_pin test_isp_imp
+# The same for T41 (Gen3, IMPVI_NUM), where seven knobs have no setter and so no caps.
+IMP_HEADERS_T41 = $(INGENIC_HEADERS)/T41/1.2.5/en
+test_isp_imp_t41: test_isp_imp.c imp_stubs.c ../src/hal_isp.c ../src/hal_mode.c ../src/hal_gain.c ../src/hal_internal.h ../include/raptor_hal.h
+	$(CC) -Wall -Wextra -std=c11 -D_GNU_SOURCE -g -fsanitize=$(SAN) -DPLATFORM_T41=1 \
+		-DHAL_MODULE_VIDEO=1 -I../include -I../src -I$(IMP_HEADERS_T41) -I$(IMP_HEADERS_T41)/imp \
+		-o $@ test_isp_imp.c imp_stubs.c ../src/hal_mode.c ../src/hal_gain.c $(LDFLAGS)
+
+test: tests $(RC_BINS) test_nna_pin test_isp_imp test_isp_imp_t41
 	./tests
 	for t in $(RC_BINS); do ./$$t || exit 1; done
 	./test_nna_pin
 	./test_isp_imp
+	./test_isp_imp_t41
 
 clean:
-	rm -f tests tests_rc_* test_nna_pin test_isp_imp
+	rm -f tests tests_rc_* test_nna_pin test_isp_imp test_isp_imp_t41
 
 .PHONY: test clean
