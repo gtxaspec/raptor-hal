@@ -1012,6 +1012,49 @@ static const struct {
     {"backlight_comp", 0, 10, 0},
 };
 
+/*
+ * Whether this build can set a knob: the same conditions as its setter above,
+ * the platform guard and the g_hal_caps flag it checks. A knob whose setter
+ * answers NOTSUP has no caps either, so a client is not offered a control the
+ * camera refuses (seven of these on T32, T33, T40 and T41).
+ */
+static bool imp_knob_settable(const char *key)
+{
+#if defined(PLATFORM_T20) || defined(PLATFORM_T21) || defined(PLATFORM_T23) ||                     \
+    defined(PLATFORM_T30) || defined(PLATFORM_T31)
+    if (strcmp(key, "sinter") == 0)
+        return g_hal_caps.has_sinter;
+    if (strcmp(key, "temper") == 0)
+        return g_hal_caps.has_temper;
+    if (strcmp(key, "highlight_depress") == 0)
+        return true;
+#else
+    if (strcmp(key, "sinter") == 0 || strcmp(key, "temper") == 0 ||
+        strcmp(key, "highlight_depress") == 0)
+        return false;
+#endif
+#if defined(PLATFORM_T23) || defined(PLATFORM_T31)
+    if (strcmp(key, "dpc_strength") == 0)
+        return g_hal_caps.has_dpc;
+    if (strcmp(key, "defog_strength") == 0)
+        return g_hal_caps.has_defog;
+    if (strcmp(key, "backlight_comp") == 0)
+        return true;
+#else
+    if (strcmp(key, "dpc_strength") == 0 || strcmp(key, "defog_strength") == 0 ||
+        strcmp(key, "backlight_comp") == 0)
+        return false;
+#endif
+#if defined(PLATFORM_T21) || defined(PLATFORM_T23) || defined(PLATFORM_T31)
+    if (strcmp(key, "drc_strength") == 0)
+        return g_hal_caps.has_drc;
+#else
+    if (strcmp(key, "drc_strength") == 0)
+        return false;
+#endif
+    return true;
+}
+
 int hal_isp_get_knob_caps(void *ctx, const char *name, rss_isp_knob_t *caps)
 {
     size_t i;
@@ -1023,6 +1066,8 @@ int hal_isp_get_knob_caps(void *ctx, const char *name, rss_isp_knob_t *caps)
     for (i = 0; i < sizeof(imp_knob_caps) / sizeof(imp_knob_caps[0]); i++) {
         if (strcmp(imp_knob_caps[i].key, name) != 0)
             continue;
+        if (!imp_knob_settable(name))
+            return RSS_ERR_NOTSUP;
 
         caps->min = imp_knob_caps[i].min;
         caps->max = imp_knob_caps[i].max;
