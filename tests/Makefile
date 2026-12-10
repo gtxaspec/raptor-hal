@@ -35,29 +35,29 @@ CXX ?= g++
 test_nna_pin: test_nna_pin.cpp ../src/hal_ivs_nna_pin.h
 	$(CXX) -std=c++11 -Wall -Wextra -Werror -g -fsanitize=$(SAN) -I../src $< -o $@
 
-# The Ingenic ISP setters and knob caps, on the host: the real src/hal_isp.c for
-# T31 with the IMP entry points stubbed (imp_stubs.c aborts if one is reached).
-IMP_HEADERS = $(INGENIC_HEADERS)/T31/1.1.6/en
-test_isp_imp: test_isp_imp.c imp_stubs.c ../src/hal_isp.c ../src/hal_mode.c ../src/hal_internal.h ../include/raptor_hal.h
-	$(CC) -Wall -Wextra -std=c11 -D_GNU_SOURCE -g -fsanitize=$(SAN) -DPLATFORM_T31=1 \
-		-DHAL_MODULE_VIDEO=1 -I../include -I../src -I$(IMP_HEADERS) -I$(IMP_HEADERS)/imp \
-		-o $@ test_isp_imp.c imp_stubs.c ../src/hal_mode.c $(LDFLAGS)
+# The Ingenic ISP setters and knob caps, on the host: the real src/hal_isp.c and
+# hal_caps.c for every Ingenic platform, with the IMP entry points stubbed
+# (imp_stubs.c aborts if one is reached). The caps follow each platform's
+# setters, which differ by platform, so each one is built.
+ISP_FAMILIES = T10:3.12.0/zh T20:3.12.0/zh T21:1.0.33/zh T23:1.3.0/en T30:1.0.5/zh \
+	T31:1.1.6/en T32:2.2.0/en T33:2.0.2.1/en T40:1.3.1/en T41:1.2.5/en
+ISP_BINS = $(foreach f,$(ISP_FAMILIES),test_isp_imp_$(firstword $(subst :, ,$(f))))
+isp_headers = $(INGENIC_HEADERS)/$(1)/$(word 2,$(subst :, ,$(filter $(1):%,$(ISP_FAMILIES))))
 
-# The same for T41 (Gen3, IMPVI_NUM), where seven knobs have no setter and so no caps.
-IMP_HEADERS_T41 = $(INGENIC_HEADERS)/T41/1.2.5/en
-test_isp_imp_t41: test_isp_imp.c imp_stubs.c ../src/hal_isp.c ../src/hal_mode.c ../src/hal_gain.c ../src/hal_internal.h ../include/raptor_hal.h
-	$(CC) -Wall -Wextra -std=c11 -D_GNU_SOURCE -g -fsanitize=$(SAN) -DPLATFORM_T41=1 \
-		-DHAL_MODULE_VIDEO=1 -I../include -I../src -I$(IMP_HEADERS_T41) -I$(IMP_HEADERS_T41)/imp \
-		-o $@ test_isp_imp.c imp_stubs.c ../src/hal_mode.c ../src/hal_gain.c $(LDFLAGS)
+test_isp_imp_%: test_isp_imp.c imp_stubs.c ../src/hal_isp.c ../src/hal_caps.c ../src/hal_mode.c ../src/hal_gain.c ../src/hal_direct.c ../src/hal_internal.h ../include/raptor_hal.h
+	$(CC) -Wall -Wextra -std=c11 -D_GNU_SOURCE -g -fsanitize=$(SAN) -DPLATFORM_$*=1 \
+		-DTEST_PLATFORM='"$*"' -DHAL_MODULE_VIDEO=1 -I../include -I../src \
+		-I$(call isp_headers,$*) -I$(call isp_headers,$*)/imp \
+		-o $@ test_isp_imp.c imp_stubs.c ../src/hal_caps.c ../src/hal_mode.c ../src/hal_gain.c \
+		../src/hal_direct.c $(LDFLAGS)
 
-test: tests $(RC_BINS) test_nna_pin test_isp_imp test_isp_imp_t41
+test: tests $(RC_BINS) test_nna_pin $(ISP_BINS)
 	./tests
 	for t in $(RC_BINS); do ./$$t || exit 1; done
 	./test_nna_pin
-	./test_isp_imp
-	./test_isp_imp_t41
+	for t in $(ISP_BINS); do ./$$t || exit 1; done
 
 clean:
-	rm -f tests tests_rc_* test_nna_pin test_isp_imp test_isp_imp_t41
+	rm -f tests tests_rc_* test_nna_pin test_isp_imp_*
 
 .PHONY: test clean

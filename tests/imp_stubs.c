@@ -1,31 +1,37 @@
 /*
  * Link-time stand-ins for the Ingenic vendor entry points.
  *
- * test_isp_imp.c builds the real src/hal_isp.c on the host for T31 and for T41,
- * which between them reference 128 IMP_* symbols that live in libimp on the camera
- * and nowhere here. This file defines the union so both builds link.
+ * test_isp_imp.c builds the real src/hal_isp.c on the host for every Ingenic
+ * platform (ISP_FAMILIES in the Makefile), which between them reference 148
+ * IMP_* symbols that live in libimp on the camera and nowhere here. This file
+ * defines the union so every build links.
  *
  * Every one of them aborts. That is the point: nothing in test_isp_imp.c should
- * ever reach the SDK -- the tests drive the argument checks and the capability
- * table, both of which answer before any vendor call -- so a stub being entered
- * means a test is exercising something it cannot actually verify, and a silent
- * `return 0` would let it pass vacuously. When a test does need a real fake,
- * replace that one stub with it.
+ * ever reach the SDK by accident -- the tests drive the argument checks and the
+ * capability table, both of which answer before any vendor call -- so a stub
+ * being entered means a test is exercising something it cannot actually verify,
+ * and a silent `return 0` would let it pass vacuously. When a test does need a
+ * real fake, replace that one stub with it.
+ *
+ * The one exception is a test that sets imp_stub_let_through: it is claiming
+ * that a call arrives at the SDK, and then each stub counts the arrival in
+ * imp_stub_arrivals and returns 0 instead of aborting. A test clears it again
+ * before it asks anything else.
  *
  * Declared (void) deliberately: this translation unit does not include the
  * vendor headers, so the prototypes cannot be honoured and do not need to be.
- * C has no name mangling, the linker only matches the name, and the body never
- * returns to its caller.
+ * C has no name mangling, the linker only matches the name, and every caller
+ * a test lets through takes an int back.
  *
- * Regenerate after adding a vendor call:
+ * Regenerate after adding a vendor call, for each PLATFORM:VERSION in the
+ * Makefile's ISP_FAMILIES:
  *
  *   gcc -c -DPLATFORM_T31 -DHAL_MODULE_VIDEO -Iinclude -Isrc \
- *       -I../raptor-common/include -Iingenic-headers/T31/1.1.6/en \
+ *       -Iingenic-headers/T31/1.1.6/en -Iingenic-headers/T31/1.1.6/en/imp \
  *       -o /tmp/hi.o src/hal_isp.c
- *   nm -u /tmp/hi.o | awk '{print $2}' | grep ^IMP_ | sort
+ *   nm -u /tmp/hi.o | awk '{print $2}' | grep ^IMP_
  *
- * and the same with -DPLATFORM_T41 and ingenic-headers/T41/1.2.5/en; the list
- * is the union of the two.
+ * the list is the union of all of them, LC_ALL=C sort -u.
  *
  * A stale list fails the link by name, which is the loud failure it should be.
  *
@@ -38,8 +44,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+int imp_stub_let_through;
+int imp_stub_arrivals;
+
 static int reached(const char *name)
 {
+    if (imp_stub_let_through) {
+        imp_stub_arrivals++;
+        return 0;
+    }
     fprintf(stderr, "FAIL: a test reached the vendor SDK (%s)\n", name);
     abort();
 }
@@ -54,6 +67,23 @@ static int reached(const char *name)
 STUB(IMP_ISP_GetDefaultBinPath)
 STUB(IMP_ISP_GetFrameDrop)
 STUB(IMP_ISP_GetSensorRegister)
+STUB(IMP_ISP_MultiCamera_Tuning_GetTotalGain)
+STUB(IMP_ISP_MultiCamera_Tuning_SetAeComp)
+STUB(IMP_ISP_MultiCamera_Tuning_SetAeFreeze)
+STUB(IMP_ISP_MultiCamera_Tuning_SetAntiFlickerAttr)
+STUB(IMP_ISP_MultiCamera_Tuning_SetBcshHue)
+STUB(IMP_ISP_MultiCamera_Tuning_SetBrightness)
+STUB(IMP_ISP_MultiCamera_Tuning_SetContrast)
+STUB(IMP_ISP_MultiCamera_Tuning_SetHVFLIP)
+STUB(IMP_ISP_MultiCamera_Tuning_SetISPCustomMode)
+STUB(IMP_ISP_MultiCamera_Tuning_SetISPRunningMode)
+STUB(IMP_ISP_MultiCamera_Tuning_SetMaxAgain)
+STUB(IMP_ISP_MultiCamera_Tuning_SetMaxDgain)
+STUB(IMP_ISP_MultiCamera_Tuning_SetSaturation)
+STUB(IMP_ISP_MultiCamera_Tuning_SetSensorFPS)
+STUB(IMP_ISP_MultiCamera_Tuning_SetSharpness)
+STUB(IMP_ISP_MultiCamera_Tuning_SetSinterStrength)
+STUB(IMP_ISP_MultiCamera_Tuning_SetTemperStrength)
 STUB(IMP_ISP_SetDefaultBinPath)
 STUB(IMP_ISP_SetFrameDrop)
 STUB(IMP_ISP_SetSensorRegister)
@@ -111,7 +141,9 @@ STUB(IMP_ISP_Tuning_GetHVFLIP)
 STUB(IMP_ISP_Tuning_GetHVFlip)
 STUB(IMP_ISP_Tuning_GetHiLightDepress)
 STUB(IMP_ISP_Tuning_GetISPCustomMode)
+STUB(IMP_ISP_Tuning_GetISPHflip)
 STUB(IMP_ISP_Tuning_GetISPRunningMode)
+STUB(IMP_ISP_Tuning_GetISPVflip)
 STUB(IMP_ISP_Tuning_GetMask)
 STUB(IMP_ISP_Tuning_GetMaxAgain)
 STUB(IMP_ISP_Tuning_GetMaxDgain)
@@ -160,7 +192,9 @@ STUB(IMP_ISP_Tuning_SetHVFLIP)
 STUB(IMP_ISP_Tuning_SetHiLightDepress)
 STUB(IMP_ISP_Tuning_SetISPBypass)
 STUB(IMP_ISP_Tuning_SetISPCustomMode)
+STUB(IMP_ISP_Tuning_SetISPHflip)
 STUB(IMP_ISP_Tuning_SetISPRunningMode)
+STUB(IMP_ISP_Tuning_SetISPVflip)
 STUB(IMP_ISP_Tuning_SetMask)
 STUB(IMP_ISP_Tuning_SetMaxAgain)
 STUB(IMP_ISP_Tuning_SetMaxDgain)
