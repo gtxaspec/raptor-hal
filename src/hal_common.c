@@ -1034,7 +1034,6 @@ static const rss_hal_ops_t g_ops = {
 
     /* ISP getters */
     .isp_get_brightness = hal_isp_get_brightness,
-    .isp_get_knob_caps = hal_isp_get_knob_caps,
     .isp_get_contrast = hal_isp_get_contrast,
     .isp_get_saturation = hal_isp_get_saturation,
     .isp_get_sharpness = hal_isp_get_sharpness,
@@ -1336,6 +1335,9 @@ static const rss_hal_ops_t g_ops = {
     .mem_pool_flush_cache = hal_mem_pool_flush_cache,
     .mem_pool_phys_to_virt = hal_mem_pool_phys_to_virt,
     .mem_pool_virt_to_phys = hal_mem_pool_virt_to_phys,
+
+    /* ISP knob caps */
+    .isp_get_knob_caps = hal_isp_get_knob_caps,
 
 #endif /* HAL_MODULE_VIDEO */
 };

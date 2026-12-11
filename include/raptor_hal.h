@@ -1057,18 +1057,6 @@ typedef struct rss_hal_ops {
     int (*isp_get_highlight_depress)(void *ctx, int *val);
     int (*isp_get_backlight_comp)(void *ctx, int *val);
 
-    /*
-     * What `name` will accept on this hardware and this tuning. Keyed by the
-     * name the daemon already publishes in its settable list rather than by an
-     * enum, because that list is what a client asks about and the backends
-     * carry the name on the row anyway.
-     *
-     * RSS_ERR_NOTSUP for a knob this platform does not have, which is how a
-     * caller learns the difference between "unsupported" and "supported and
-     * currently pinned to one value".
-     */
-    int (*isp_get_knob_caps)(void *ctx, const char *name, rss_isp_knob_t *caps);
-
     /* Sensors whose main channel the ISP driver was loaded to feed straight
      * to the encoder (IVDC, direct_mode=N on T32/T33: sensors 0..N-1).
      * Their main encoder channels must be created with ivdc set, and their
@@ -1375,6 +1363,23 @@ typedef struct rss_hal_ops {
     int (*mem_pool_flush_cache)(void *ctx, void *ptr, uint32_t size);
     void *(*mem_pool_phys_to_virt)(void *ctx, uint32_t phys_addr);
     uint32_t (*mem_pool_virt_to_phys)(void *ctx, void *virt_addr);
+
+    /* --- ISP knob caps ---
+     *
+     * Appended at the end of the table, after every member that predates it,
+     * so those keep their offsets. */
+
+    /*
+     * What `name` will accept on this hardware and this tuning. Keyed by the
+     * name the daemon already publishes in its settable list rather than by an
+     * enum, because that list is what a client asks about and the backends
+     * carry the name on the row anyway.
+     *
+     * RSS_ERR_NOTSUP for a knob this platform does not have, which is how a
+     * caller learns the difference between "unsupported" and "supported and
+     * currently pinned to one value".
+     */
+    int (*isp_get_knob_caps)(void *ctx, const char *name, rss_isp_knob_t *caps);
 
 } rss_hal_ops_t;
 

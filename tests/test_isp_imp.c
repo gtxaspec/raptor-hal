@@ -23,8 +23,17 @@
 
 #include "hal_isp.c"
 
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
+
+/*
+ * isp_get_knob_caps was added to rss_hal_ops_t after the table's last member,
+ * so every member that predates it keeps its offset.
+ */
+_Static_assert(offsetof(rss_hal_ops_t, isp_get_knob_caps) >
+                   offsetof(rss_hal_ops_t, mem_pool_virt_to_phys),
+               "isp_get_knob_caps comes after every older member of rss_hal_ops_t");
 
 /*
  * g_hal_caps is the real one: the Makefile links src/hal_caps.c, so the flags
