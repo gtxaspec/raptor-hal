@@ -35,12 +35,17 @@ CXX ?= g++
 test_nna_pin: test_nna_pin.cpp ../src/hal_ivs_nna_pin.h
 	$(CXX) -std=c++11 -Wall -Wextra -Werror -g -fsanitize=$(SAN) -I../src $< -o $@
 
-test: tests $(RC_BINS) test_nna_pin
+# The Uranus backend's nmem= reader (C++, no SDK)
+test_nna_nmem: test_nna_nmem.cpp ../src/hal_ivs_nmem.h
+	$(CXX) -std=c++11 -Wall -Wextra -Werror -g -fsanitize=$(SAN) -I../src $< -o $@
+
+test: tests $(RC_BINS) test_nna_pin test_nna_nmem
 	./tests
 	for t in $(RC_BINS); do ./$$t || exit 1; done
 	./test_nna_pin
+	./test_nna_nmem
 
 clean:
-	rm -f tests tests_rc_* test_nna_pin
+	rm -f tests tests_rc_* test_nna_pin test_nna_nmem
 
 .PHONY: test clean
