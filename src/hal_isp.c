@@ -33,17 +33,16 @@ extern const rss_hal_caps_t g_hal_caps;
  * the same layer that publishes the capability enforces it.
  *
  * The alternative is not "the request is ignored". RSS_ISP_AUTO is INT_MIN, and
- * every setter here starts by clamping, so without this the sentinel arrives as
- * a perfectly ordinary 0 -- `set-saturation auto` returning ok and producing a
- * greyscale image, which rvd then writes back to the config as `saturation =
- * auto` so it survives the reboot. ae_comp was worse: it takes a bare int and
- * handed INT_MIN straight to the SDK.
+ * every setter here starts by clamping, so without this the sentinel would
+ * arrive as a perfectly ordinary 0 -- a `set-saturation auto` answering ok with
+ * a greyscale image. ae_comp would be worse: it takes a bare int and would hand
+ * INT_MIN straight to the SDK.
  *
- * RSS_ERR_INVAL rather than NOTSUP so the answer matches SigmaStar's for the
- * same question -- see i6c_iq_set_scalar, which refuses auto on a knob that has
- * no auto mode. A caller asking "does this knob take the word" should get one
- * answer across the family, and it should come from caps rather than from a
- * failed write either way.
+ * RSS_ERR_INVAL rather than NOTSUP: the knob exists, and it is the value that
+ * is refused, as a backend with auto modes refuses auto on a knob that has
+ * none. A caller asking "does this knob take the word" should get one answer
+ * across backends, and it should come from caps rather than from a failed
+ * write either way.
  *
  * Expands to a return, hence the shouting name.
  */
