@@ -51,13 +51,26 @@ test_isp_imp_%: test_isp_imp.c imp_stubs.c ../src/hal_isp.c ../src/hal_caps.c ..
 		-o $@ test_isp_imp.c imp_stubs.c ../src/hal_caps.c ../src/hal_mode.c ../src/hal_gain.c \
 		../src/hal_direct.c $(LDFLAGS)
 
-test: tests $(RC_BINS) test_nna_pin $(ISP_BINS)
+# The SigmaStar Infinity6C backend, on the host: the real src/infinity6c/*.c with
+# MI stubbed through the backend's function pointers.
+SIGMASTAR_HEADERS ?= ../sigmastar-mi-headers
+I6C_TEST_CFLAGS = -Wall -Wextra -std=c11 -D_GNU_SOURCE -g -fsanitize=$(SAN) -fno-sanitize-recover=all \
+	-DPLATFORM_INFINITY6C=1 -I../include -I../src \
+	-I../src/infinity6c -I$(SIGMASTAR_HEADERS)/infinity6c
+I6C_TESTS = test_isp_i6c test_enc_i6c test_fs_i6c
+# The test_* suites build the backend, so they link its MI loader too.
+$(I6C_TESTS): %: %.c $(wildcard ../src/infinity6c/*.c ../src/infinity6c/*.h ../include/*.h)
+	$(CC) $(I6C_TEST_CFLAGS) -o $@ $< \
+		$(if $(filter test_%,$@),../src/infinity6c/i6c_mi.c -ldl) $(LDFLAGS)
+
+test: tests $(RC_BINS) test_nna_pin $(ISP_BINS) $(I6C_TESTS)
 	./tests
 	for t in $(RC_BINS); do ./$$t || exit 1; done
 	./test_nna_pin
 	for t in $(ISP_BINS); do ./$$t || exit 1; done
+	for t in $(I6C_TESTS); do ./$$t || exit 1; done
 
 clean:
-	rm -f tests tests_rc_* test_nna_pin test_isp_imp_*
+	rm -f tests tests_rc_* test_nna_pin test_isp_imp_* $(I6C_TESTS)
 
 .PHONY: test clean

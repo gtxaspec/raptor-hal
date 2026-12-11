@@ -3,3 +3,4 @@
 *.d
 tests/tests
 tests/tests_rc_*
+src/infinity6c/.mi3-abi-checked
