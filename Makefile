@@ -1,18 +1,22 @@
-# Raptor HAL - Hardware Abstraction Layer for Ingenic and Novatek SoCs
+# Raptor HAL - Hardware Abstraction Layer for Ingenic, Novatek and SigmaStar SoCs
 #
 # Usage:
 #   make PLATFORM=T31 CROSS_COMPILE=mipsel-linux-
 #   make PLATFORM=T40 CROSS_COMPILE=mipsel-linux- INGENIC_HEADERS=/path/to/headers
 #   make PLATFORM=NA51055 CROSS_COMPILE=arm-linux- HDAL_INCLUDE=/path/to/hdal/include
+#   make PLATFORM=INFINITY6C CROSS_COMPILE=arm-linux-
 #   make PLATFORM=T31 clean
 #
 # Required variables:
-#   PLATFORM        - Target SoC: T10, T20, T21, T23, T30, T31, T32, T40, T41, NA51055
+#   PLATFORM        - Target SoC: T10, T20, T21, T23, T30, T31, T32, T40, T41, NA51055,
+#                     INFINITY6C
 #   CROSS_COMPILE   - Cross-compiler prefix (e.g. mipsel-linux-)
 #
 # Optional variables:
 #   INGENIC_HEADERS - Path to ingenic-headers repo (default: ../ingenic-headers)
 #   HDAL_INCLUDE    - Path to the Novatek HDAL headers (NA51055 only)
+#   SIGMASTAR_HEADERS - Path to sigmastar-mi-headers, the MI 3.0 ABI declarations
+#                     (INFINITY6C only; default: sigmastar-mi-headers)
 #   INGENIC_LIB     - Path to ingenic-lib repo (default: ../ingenic-lib)
 #   V4L2_OPENIMP    - Set to 1 for the optional V4L2/OpenIMP AVC bridge
 #   JZDL_INCLUDE    - Path to Ingenic jzdl headers: build hal_jzdl_* on libjzdl.m.so
@@ -29,7 +33,7 @@ $(error PLATFORM not set. Use: make PLATFORM=T31)
 endif
 
 # Validate platform
-VALID_PLATFORMS := T10 T20 T21 T23 T30 T31 T32 T33 T40 T41 NA51055
+VALID_PLATFORMS := T10 T20 T21 T23 T30 T31 T32 T33 T40 T41 NA51055 INFINITY6C
 ifeq ($(filter $(PLATFORM),$(VALID_PLATFORMS)),)
 $(error Invalid PLATFORM=$(PLATFORM). Valid: $(VALID_PLATFORMS))
 endif
@@ -87,6 +91,12 @@ NOVATEK := 1
 HDAL_INCLUDE ?= hdal-include
 # Vendor headers are not -Wextra clean.
 CFLAGS  += -isystem $(HDAL_INCLUDE) -D__LINUX
+else ifeq ($(PLATFORM),INFINITY6C)
+SIGMASTAR := 1
+SIGMASTAR_HEADERS ?= sigmastar-mi-headers
+# The MI ABI comes from SIGMASTAR_HEADERS; the libraries are reached through
+# dlopen at run time, so nothing from the vendor is needed to build.
+CFLAGS  += -I$(SIGMASTAR_HEADERS)/infinity6c -Isrc/infinity6c
 else
 CFLAGS  += -I$(SDK_INCLUDE)
 CFLAGS  += -I$(SDK_INCLUDE)/imp
@@ -187,6 +197,19 @@ AUDIO_SRCS :=
 CXX_SRCS   :=
 endif
 
+# SigmaStar Infinity6C (MI 3.0): the backend in src/infinity6c, no IMP sources.
+# hal_gpio.c is plain sysfs and shared.
+ifeq ($(SIGMASTAR),1)
+CORE_SRCS  := src/infinity6c/hal_caps.c src/infinity6c/i6c_mi.c
+VIDEO_SRCS := src/infinity6c/hal_framesource.c \
+              src/infinity6c/hal_encoder.c \
+              src/infinity6c/hal_isp.c \
+              src/infinity6c/hal_osd.c \
+              src/hal_gpio.c
+AUDIO_SRCS := src/infinity6c/hal_audio.c
+CXX_SRCS   :=
+endif
+
 CORE_OBJS  := $(CORE_SRCS:.c=.o)
 VIDEO_OBJS := $(VIDEO_SRCS:.c=.o) $(CXX_SRCS:.cpp=.o)
 AUDIO_OBJS := $(AUDIO_SRCS:.c=.o)
@@ -194,6 +217,9 @@ AUDIO_OBJS := $(AUDIO_SRCS:.c=.o)
 ifeq ($(NOVATEK),1)
 COMMON_VIDEO_OBJ :=
 COMMON_AUDIO_OBJ :=
+else ifeq ($(SIGMASTAR),1)
+COMMON_VIDEO_OBJ := src/infinity6c/hal_common_video.o
+COMMON_AUDIO_OBJ := src/infinity6c/hal_common_audio.o
 else
 COMMON_VIDEO_OBJ := src/hal_common_video.o
 COMMON_AUDIO_OBJ := src/hal_common_audio.o
@@ -220,6 +246,25 @@ src/hal_common_audio.o: src/hal_common.c
 	@echo "  CC      $< (audio)"
 	$(Q)$(CC) $(CFLAGS) -DHAL_MODULE_AUDIO -MMD -MP -c $< -o $@
 
+src/infinity6c/hal_common_video.o: src/infinity6c/hal_common.c
+	@echo "  CC      $< (video)"
+	$(Q)$(CC) $(CFLAGS) -DHAL_MODULE_VIDEO -MMD -MP -c $< -o $@
+
+src/infinity6c/hal_common_audio.o: src/infinity6c/hal_common.c
+	@echo "  CC      $< (audio)"
+	$(Q)$(CC) $(CFLAGS) -DHAL_MODULE_AUDIO -MMD -MP -c $< -o $@
+
+# The MI ABI's size and offset assertions, compiled with this build's own
+# compiler, so a SIGMASTAR_HEADERS whose layout no longer matches fails here.
+ifeq ($(SIGMASTAR),1)
+MI3_ABI_STAMP := src/infinity6c/.mi3-abi-checked
+$(MI3_ABI_STAMP): $(wildcard $(SIGMASTAR_HEADERS)/infinity6c/*.h $(SIGMASTAR_HEADERS)/tests/abi.c)
+	@echo "  ABI     $(SIGMASTAR_HEADERS)"
+	$(Q)$(MAKE) -s -C $(SIGMASTAR_HEADERS) abi-check CC="$(CC)"
+	$(Q)touch $@
+$(COMMON_VIDEO_OBJ) $(COMMON_AUDIO_OBJ) $(CORE_OBJS) $(VIDEO_OBJS) $(AUDIO_OBJS): | $(MI3_ABI_STAMP)
+endif
+
 $(LIB_VIDEO): $(COMMON_VIDEO_OBJ) $(CORE_OBJS) $(VIDEO_OBJS)
 	@echo "  AR      $@"
 	$(Q)$(AR) rcs $@ $^
@@ -242,6 +287,7 @@ clean:
 	@echo "  CLEAN"
 	$(Q)rm -f $(ALL_OBJS) $(DEPS) src/hal_v4l2.o src/hal_v4l2.d src/hal_novatek.o src/hal_novatek.d \
 		$(LIB_VIDEO) $(LIB_AUDIO)
+	$(Q)rm -f src/infinity6c/*.o src/infinity6c/*.d src/infinity6c/.mi3-abi-checked
 
 info:
 	@echo "Platform:        $(PLATFORM)"

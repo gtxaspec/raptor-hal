@@ -25,9 +25,12 @@
  * SPDX-License-Identifier: MIT
  */
 
-#include "hal_internal.h"
+#include "hal_log.h"
 
+#include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
 #include <unistd.h>
 
 /* Maximum path length for sysfs GPIO files */
