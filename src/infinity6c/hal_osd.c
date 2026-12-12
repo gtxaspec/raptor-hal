@@ -277,19 +277,18 @@ static int i6c_osd_probe_pixfmt(infinity6c_state_t *st)
         st->rgn.destroy(I6C_SOC_ID, probe_handle);
         st->rgn_fmt = tries[i];
         st->rgn_fmt_known = true;
-        HAL_LOG_INFO("osd: using %s%s%s", i6c_osd_fmt_name(tries[i]),
-                     tries[i] == MI3_RGN_PIXEL_FORMAT_ARGB8888 ? " (no conversion needed)" : "",
+        HAL_LOG_INFO("osd: using %s%s", i6c_osd_fmt_name(tries[i]),
                      want && want[0] ? " (RSS_OSD_PIXFMT)" : "");
         return RSS_OK;
     }
 
     if (want && want[0])
         HAL_LOG_ERR("osd: RSS_OSD_PIXFMT=%s matched no probeable format, or MI_RGN_Create "
-                    "rejected it (try ARGB8888, ARGB4444 or ARGB1555)",
+                    "rejected it (ARGB4444 or ARGB1555)",
                     want);
     else
         HAL_LOG_ERR("osd: MI_RGN_Create rejected every pixel format tried "
-                    "(ARGB8888, ARGB4444, ARGB1555)");
+                    "(ARGB4444, ARGB1555)");
     return RSS_ERR_NOTSUP;
 }
 
