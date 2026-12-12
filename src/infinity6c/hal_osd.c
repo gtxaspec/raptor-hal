@@ -225,7 +225,7 @@ static void i6c_osd_fill_chn(const infinity6c_osd_region_t *r, mi3_rgn_chn_param
  *
  * The accepted set is decided in mi_rgn.ko and cannot be
  * known statically, so probe by creating and destroying a 2x2 region,
- * cheapest-conversion-first. RSS_OSD_PIXFMT narrows the list for bring-up.
+ * cheapest-conversion-first. RSS_I6C_OSD_PIXFMT narrows the list for bring-up.
  *
  * ARGB8888 is not a candidate on this part, even though it is the one format that
  * needs no conversion from rvd's BGRA. The RGN chapter of the vendor
@@ -244,7 +244,7 @@ static int i6c_osd_probe_pixfmt(infinity6c_state_t *st)
     static const mi3_rgn_pixel_format_t tries[] = {MI3_RGN_PIXEL_FORMAT_ARGB4444,
                                                    MI3_RGN_PIXEL_FORMAT_ARGB1555};
     const unsigned int probe_handle = I6C_OSD_REGION_MAX;
-    const char *want = getenv("RSS_OSD_PIXFMT");
+    const char *want = getenv("RSS_I6C_OSD_PIXFMT");
     unsigned int i;
 
     if (st->rgn_fmt_known)
@@ -278,12 +278,12 @@ static int i6c_osd_probe_pixfmt(infinity6c_state_t *st)
         st->rgn_fmt = tries[i];
         st->rgn_fmt_known = true;
         HAL_LOG_INFO("osd: using %s%s", i6c_osd_fmt_name(tries[i]),
-                     want && want[0] ? " (RSS_OSD_PIXFMT)" : "");
+                     want && want[0] ? " (RSS_I6C_OSD_PIXFMT)" : "");
         return RSS_OK;
     }
 
     if (want && want[0])
-        HAL_LOG_ERR("osd: RSS_OSD_PIXFMT=%s matched no probeable format, or MI_RGN_Create "
+        HAL_LOG_ERR("osd: RSS_I6C_OSD_PIXFMT=%s matched no probeable format, or MI_RGN_Create "
                     "rejected it (ARGB4444 or ARGB1555)",
                     want);
     else
