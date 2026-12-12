@@ -202,11 +202,12 @@ extern int hal_isp_set_highlight_depress(void *ctx, int val);
 extern int hal_isp_set_defog_strength(void *ctx, int val);
 
 /* ISP getters and advanced tuning (hal_isp.c) */
-extern int hal_isp_get_brightness(void *ctx, uint8_t *val);
-extern int hal_isp_get_contrast(void *ctx, uint8_t *val);
-extern int hal_isp_get_saturation(void *ctx, uint8_t *val);
-extern int hal_isp_get_sharpness(void *ctx, uint8_t *val);
-extern int hal_isp_get_hue(void *ctx, uint8_t *val);
+extern int hal_isp_get_brightness(void *ctx, int *val);
+extern int hal_isp_get_knob_caps(void *ctx, const char *name, rss_isp_knob_t *caps);
+extern int hal_isp_get_contrast(void *ctx, int *val);
+extern int hal_isp_get_saturation(void *ctx, int *val);
+extern int hal_isp_get_sharpness(void *ctx, int *val);
+extern int hal_isp_get_hue(void *ctx, int *val);
 extern int hal_isp_get_hvflip(void *ctx, int *hflip, int *vflip);
 extern int hal_isp_get_running_mode(void *ctx, rss_isp_mode_t *mode);
 extern int hal_isp_get_direct_sensors(void *ctx, int *count);
@@ -218,13 +219,13 @@ extern int hal_isp_get_max_dgain(void *ctx, uint32_t *gain);
 extern int hal_isp_get_sensor_attr(void *ctx, uint32_t *width, uint32_t *height);
 extern int hal_isp_get_ae_comp(void *ctx, int *val);
 extern int hal_isp_get_module_control(void *ctx, uint32_t *modules);
-extern int hal_isp_get_sinter_strength(void *ctx, uint8_t *val);
-extern int hal_isp_get_temper_strength(void *ctx, uint8_t *val);
-extern int hal_isp_get_defog_strength(void *ctx, uint8_t *val);
-extern int hal_isp_get_dpc_strength(void *ctx, uint8_t *val);
-extern int hal_isp_get_drc_strength(void *ctx, uint8_t *val);
-extern int hal_isp_get_highlight_depress(void *ctx, uint8_t *val);
-extern int hal_isp_get_backlight_comp(void *ctx, uint8_t *val);
+extern int hal_isp_get_sinter_strength(void *ctx, int *val);
+extern int hal_isp_get_temper_strength(void *ctx, int *val);
+extern int hal_isp_get_defog_strength(void *ctx, int *val);
+extern int hal_isp_get_dpc_strength(void *ctx, int *val);
+extern int hal_isp_get_drc_strength(void *ctx, int *val);
+extern int hal_isp_get_highlight_depress(void *ctx, int *val);
+extern int hal_isp_get_backlight_comp(void *ctx, int *val);
 extern int hal_isp_set_ae_weight(void *ctx, const uint8_t weight[15][15]);
 extern int hal_isp_get_ae_weight(void *ctx, uint8_t weight[15][15]);
 extern int hal_isp_get_ae_zone(void *ctx, uint32_t zone[15][15]);
@@ -1334,6 +1335,9 @@ static const rss_hal_ops_t g_ops = {
     .mem_pool_flush_cache = hal_mem_pool_flush_cache,
     .mem_pool_phys_to_virt = hal_mem_pool_phys_to_virt,
     .mem_pool_virt_to_phys = hal_mem_pool_virt_to_phys,
+
+    /* ISP knob caps */
+    .isp_get_knob_caps = hal_isp_get_knob_caps,
 
 #endif /* HAL_MODULE_VIDEO */
 };
