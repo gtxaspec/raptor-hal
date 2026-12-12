@@ -1,1 +1,6 @@
 test_nna_pin
+test_isp_imp_*
+test_isp_i6c
+test_enc_i6c
+test_fs_i6c
+t_venc_buf_i6c
