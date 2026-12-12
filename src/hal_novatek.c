@@ -2300,7 +2300,7 @@ static int nvt_isp_set_defog_strength(void *ctx, int val)
     return img_set(ctx, NVT_IMG_DEFOG, val ? 1 : 0);
 }
 
-static int nvt_isp_get_defog_strength(void *vctx, uint8_t *val)
+static int nvt_isp_get_defog_strength(void *vctx, int *val)
 {
     rss_hal_ctx_t *ctx = vctx;
     uint32_t buf[64] = {0};
@@ -2341,12 +2341,12 @@ static int img_get(void *vctx, int which)
 }
 
 #define NVT_IMG_GETTER_U8(fn, which)                                                               \
-    static int fn(void *ctx, uint8_t *val)                                                         \
+    static int fn(void *ctx, int *val)                                                             \
     {                                                                                              \
         int v = img_get(ctx, which);                                                               \
         if (!val)                                                                                  \
             return RSS_ERR_INVAL;                                                                  \
-        *val = (uint8_t)(v < 0 ? 128 : v > 255 ? 255 : v);                                         \
+        *val = v < 0 ? 128 : v > 255 ? 255 : v;                                                    \
         return RSS_OK;                                                                             \
     }
 
