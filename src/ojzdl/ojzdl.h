@@ -45,7 +45,8 @@ int ojzdl_forward(ojzdl_net *n);
 const float *ojzdl_output(const ojzdl_net *n, size_t *count);
 
 /* Any blob after forward: int8 activations (dtype 20) or floats (heads).
- * Returns 0 if the blob exists; fills shape and exactly one of i8 / f32. */
+ * Returns 0 if the blob exists; fills shape and exactly one of i8 / f32.
+ * Without ojzdl_keep_blobs(n, 1), a concat input written in place returns -1. */
 int ojzdl_blob(const ojzdl_net *n, int blob, int *h, int *w, int *c, int *bits,
                const int8_t **i8, const float **f32);
 

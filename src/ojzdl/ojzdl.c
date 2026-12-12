@@ -55,6 +55,9 @@ typedef struct {
 	size_t n;         /* element count */
 	int owner;        /* blob index that owns the storage */
 	int last_use;     /* last layer index reading it */
+	int cat;          /* concat output this blob is written into in place, or -1 [plan_memory] */
+	size_t cat_off;   /* its channel offset there */
+	size_t ps;        /* bytes from one pixel to the next: c, or the concat's c when in place */
 } blob_t;
 
 typedef struct {
@@ -557,7 +560,7 @@ static int infer_shapes(ojzdl_net *n, const char **err)
 		n->B[i].last_use = -1;
 	}
 	n->B[n->in_blob] = (blob_t){ n->in_h, n->in_w, n->in_c, IMG_BITS, NULL, NULL,
-		(size_t)n->in_h * n->in_w * n->in_c, n->in_blob, -1 };
+		(size_t)n->in_h * n->in_w * n->in_c, n->in_blob, -1, -1, 0, 0 };
 	known[n->in_blob] = 1;
 
 	for (i = 0; i < n->nlayers; i++) {
@@ -580,7 +583,7 @@ static int infer_shapes(ojzdl_net *n, const char **err)
 		y = &n->B[l->top[0]];
 		if (x->bits == 0 && l->type != T_PACK)
 			FAIL("float blob fed to an int8 layer");
-		*y = (blob_t){ 0, 0, 0, 0, NULL, NULL, 0, l->top[0], -1 };
+		*y = (blob_t){ 0, 0, 0, 0, NULL, NULL, 0, l->top[0], -1, -1, 0, 0 };
 
 		switch (l->type) {
 		case T_CONV_FIRST: case T_DW: case T_DW8: {
@@ -870,6 +873,24 @@ static int build_weights(ojzdl_net *n)
 /* ------------------------------------------------------------------ layers */
 
 #if OJZDL_HAVE_MXU2
+static void fill_pad_row(int8_t *dst, const blob_t *x, int iy, int pl, int pr, int8_t pad,
+                         size_t rs, size_t row_sz)
+{
+	int c = x->c;
+	if (iy < 0 || iy >= x->h) {
+		memset(dst, pad, row_sz);
+		return;
+	}
+	if (pl)
+		memset(dst, pad, (size_t)pl * (size_t)c);
+	memcpy(dst + (size_t)pl * (size_t)c, x->i8 + (size_t)iy * (size_t)x->w * (size_t)c,
+	       (size_t)x->w * (size_t)c);
+	if (pr)
+		memset(dst + (size_t)(pl + x->w) * (size_t)c, pad, (size_t)pr * (size_t)c);
+	if (row_sz > rs)
+		memset(dst + rs, pad, row_sz - rs);
+}
+
 static int first_requant_row(const layer_t *l, const int16_t *acc, int wo, int8_t *dst, int bits)
 {
 	int px, o, co = l->p[0];
@@ -892,34 +913,45 @@ static void conv_first(const ojzdl_net *n, const layer_t *l, const blob_t *x, bl
 #if OJZDL_HAVE_MXU2
 	if (n->simd && l->simd) {
 		const int32_t *P = l->p;
-		int pt = P[8], pb = P[9], pl = P[10], pr = P[11], sh = P[5], sw = P[6];
-		int hp = x->h + pt + pb, wpx = x->w + pl + pr, ci = x->c, co = y->c;
-		size_t rs = (size_t)wpx * ci, iy, oy;
-		/* scratch: padded image (+16: the kernel reads 16 bytes from each row
-		 * start), then the tail pixels' int16 accumulators [plan_memory] */
-		int8_t *xp = n->scratch;
-		int16_t *acc = (int16_t *)(void *)(n->scratch + ALIGN16((size_t)hp * rs + 16));
-		memset(xp, -IMG_OFFSET, (size_t)hp * rs + 16);
-		for (iy = 0; iy < (size_t)x->h; iy++)
-			memcpy(xp + (iy + pt) * rs + (size_t)pl * ci, x->i8 + iy * x->w * ci, (size_t)x->w * ci);
+		int pt = P[8], pl = P[10], pr = P[11], sh = P[5], sw = P[6];
+		int wpx = x->w + pl + pr, ci = x->c, co = y->c;
+		size_t rs = (size_t)wpx * (size_t)ci, row_sz = ALIGN16(rs + 16), oy;
+		/* scratch: 3-row padded ring (+16: kernel reads 16 bytes from each pixel start),
+		 * then tail pixels' int16 accumulators [plan_memory] */
+		int8_t *ring = n->scratch;
+		int16_t *acc = (int16_t *)(void *)(ring + 3 * row_sz);
+		int slot_iy[3] = { -2, -2, -2 };
+		int8_t pad = (int8_t)-(1 << (x->bits - 1));
 		for (oy = 0; oy < (size_t)y->h; oy++) {
-			const int8_t *row0 = xp + oy * sh * rs;
-			int8_t *drow = y->i8 + oy * y->w * co;
-			int px = (int)ojzdl_first_mxu2(row0, rs, y->w, sw * ci, l->wp,
-			                               l->wper, co, l->qtab, y->bits, drow);
-			int px0 = px;
-			for (; px < y->w; px++) {      /* tail pixels: same sums in C */
-				int o, ky, k;
-				for (o = 0; o < co; o++) {
-					int32_t a = 0;
-					for (ky = 0; ky < 3; ky++)
-						for (k = 0; k < 9; k++)
-							a += (int32_t)l->w[(size_t)o * 27 + ky * 9 + k] *
-							     row0[ky * rs + (size_t)px * sw * ci + k];
-					acc[(size_t)(px - px0) * co + o] = (int16_t)a;
+			int y0 = (int)oy * sh - pt, ky;
+			const int8_t *rp[3];
+			for (ky = 0; ky < 3; ky++) {
+				int iy = y0 + ky;
+				int s = (iy + pt) % 3;
+				if (slot_iy[s] != iy) {
+					fill_pad_row(ring + (size_t)s * row_sz, x, iy, pl, pr, pad, rs, row_sz);
+					slot_iy[s] = iy;
 				}
+				rp[ky] = ring + (size_t)s * row_sz;
 			}
-			first_requant_row(l, acc, y->w - px0, drow + (size_t)px0 * co, y->bits);
+			{
+				int8_t *drow = y->i8 + oy * y->w * co;
+				int px = (int)ojzdl_first_mxu2(rp[0], rp[1], rp[2], y->w, sw * ci, l->wp,
+				                               l->wper, co, l->qtab, y->bits, drow);
+				int px0 = px;
+				for (; px < y->w; px++) {      /* tail pixels: same sums in C */
+					int o, k;
+					for (o = 0; o < co; o++) {
+						int32_t a = 0;
+						for (ky = 0; ky < 3; ky++)
+							for (k = 0; k < 9; k++)
+								a += (int32_t)l->w[(size_t)o * 27 + ky * 9 + k] *
+								     rp[ky][(size_t)px * sw * ci + k];
+						acc[(size_t)(px - px0) * co + o] = (int16_t)a;
+					}
+				}
+				first_requant_row(l, acc, y->w - px0, drow + (size_t)px0 * co, y->bits);
+			}
 		}
 		return;
 	}
@@ -1006,20 +1038,30 @@ static void conv_dw(const ojzdl_net *n, const layer_t *l, const blob_t *x, blob_
 #if OJZDL_HAVE_MXU2
 	if (n->simd && l->simd) {
 		const int32_t *P = l->p;
-		int pt = P[8], pb = P[9], pl = P[10], pr = P[11];
-		int wpx = x->w + pl + pr, c = x->c;
-		size_t rs = (size_t)wpx * c, iy;
-		int8_t *xp = n->scratch; /* padded input [plan_memory] */
-		{
-			/* [fmt: Arithmetic] pad with the activation zero */
-			memset(xp, -(1 << (x->bits - 1)), (size_t)(x->h + pt + pb) * rs);
-			for (iy = 0; iy < (size_t)x->h; iy++)
-				memcpy(xp + (iy + pt) * rs + (size_t)pl * c, x->i8 + iy * x->w * c, (size_t)x->w * c);
-			ojzdl_dw_mxu2(xp, wpx, y->h, y->w, c, P[5], l->wp, (const uint8_t *)l->q16,
-			              (const uint8_t *)(l->q16 + c), (const uint8_t *)(l->q16 + 2 * c),
-			              y->bits, y->i8);
-			return;
+		int pt = P[8], pl = P[10], pr = P[11], sh = P[5];
+		int wpx = x->w + pl + pr, c = x->c, oy;
+		size_t rs = (size_t)wpx * (size_t)c, row_sz = ALIGN16(rs);
+		int8_t *ring = n->scratch; /* 3-row padded ring [plan_memory] */
+		int slot_iy[3] = { -2, -2, -2 };
+		int8_t pad = (int8_t)-(1 << (x->bits - 1));
+		for (oy = 0; oy < y->h; oy++) {
+			int y0 = oy * sh - pt, ky;
+			const int8_t *rp[3];
+			for (ky = 0; ky < 3; ky++) {
+				int iy = y0 + ky;
+				int s = (iy + pt) % 3;
+				if (slot_iy[s] != iy) {
+					fill_pad_row(ring + (size_t)s * row_sz, x, iy, pl, pr, pad, rs, row_sz);
+					slot_iy[s] = iy;
+				}
+				rp[ky] = ring + (size_t)s * row_sz;
+			}
+			ojzdl_dw_row_mxu2(rp[0], rp[1], rp[2], y->w, c, sh, l->wp,
+			                  (const uint8_t *)l->q16, (const uint8_t *)(l->q16 + c),
+			                  (const uint8_t *)(l->q16 + 2 * c), y->bits,
+			                  y->i8 + (size_t)oy * (size_t)y->w * (size_t)c);
 		}
+		return;
 	}
 #else
 	(void)n;
@@ -1089,11 +1131,12 @@ static int32_t dot_pw(const layer_t *l, const int8_t *x, int ci, int o)
 	return s;
 }
 
-/* type 52 on MXU2: exact int32 sums from the head kernels, PW8_CHUNK pixels at
- * a time into scratch, then the int32 requant [plan_memory] */
+/* type 52 and head strip chunks into scratch [plan_memory] */
 #define PW8_CHUNK 32
+#define HEAD_CHUNK 32
 
-static void conv_pw(const ojzdl_net *n, const layer_t *l, const blob_t *x, int8_t *dst, int bits)
+/* dst: output pixel p at dst + p * ps (ps >= co; ps > co when written into a concat in place) */
+static void conv_pw(const ojzdl_net *n, const layer_t *l, const blob_t *x, int8_t *dst, size_t ps, int bits)
 {
 	int ci = x->c, co = l->p[0], o;
 	size_t px = 0, npx = (size_t)x->h * x->w;
@@ -1108,20 +1151,20 @@ static void conv_pw(const ojzdl_net *n, const layer_t *l, const blob_t *x, int8_
 				for (f = 0; f < l->nfix; f++)
 					acc[k * co + l->fix[f]] = dot8(x->i8 + (px + k) * ci, l->w + (size_t)l->fix[f] * ci, ci);
 				for (o = 0; o < co; o++)
-					dst[(px + k) * co + o] = requant32(acc[k * co + o], l->q, co, o, bits);
+					dst[(px + k) * ps + o] = requant32(acc[k * co + o], l->q, co, o, bits);
 			}
 		}
 		return;
 	}
 	if (n->simd && l->simd)
 		px = ojzdl_pw_mxu2(x->i8, npx, ci, l->wp, co, (const uint8_t *)l->q16,
-		                   (const uint8_t *)(l->q16 + co), (const uint8_t *)(l->q16 + 2 * co), bits, dst);
+		                   (const uint8_t *)(l->q16 + co), (const uint8_t *)(l->q16 + 2 * co), bits, dst, ps);
 #else
 	(void)n;
 #endif
 	for (; px < npx; px++) {
 		const int8_t *src = x->i8 + px * ci;
-		int8_t *d = dst + px * co;
+		int8_t *d = dst + px * ps;
 		if (l->type == T_PW8)
 			for (o = 0; o < co; o++)
 				d[o] = requant32(dot8(src, l->w + (size_t)o * ci, ci), l->q, co, o, bits);
@@ -1161,22 +1204,10 @@ static void head(const ojzdl_net *n, const layer_t *l, const blob_t *x, blob_t *
 #if OJZDL_HAVE_MXU2
 	if (n->simd && l->simd) {
 		int32_t *acc = (int32_t *)(void *)n->scratch; /* [plan_memory] */
-		ojzdl_head4x4_mxu2(x->i8, npx, ci, l->w, co, acc);
-		for (px = 0; px < npx; px++) {
-			const int32_t *a = acc + px * co;
-			float *d = y->f32 + px * co;
-			/* four independent conversions per step: the in-order core overlaps them
-			 * (the same operations per output, so the same floats) */
-			for (o = 0; o + 4 <= co; o += 4) {
-				float f0 = (float)(a[o] + l->q[o]), f1 = (float)(a[o + 1] + l->q[o + 1]);
-				float f2 = (float)(a[o + 2] + l->q[o + 2]), f3 = (float)(a[o + 3] + l->q[o + 3]);
-				d[o] = f0 * l->scale[o];
-				d[o + 1] = f1 * l->scale[o + 1];
-				d[o + 2] = f2 * l->scale[o + 2];
-				d[o + 3] = f3 * l->scale[o + 3];
-			}
-			for (; o < co; o++)
-				d[o] = (float)(a[o] + l->q[o]) * l->scale[o];
+		for (px = 0; px < npx; px += HEAD_CHUNK) {
+			size_t m = npx - px < HEAD_CHUNK ? npx - px : HEAD_CHUNK;
+			ojzdl_head4x4_mxu2(x->i8 + px * ci, m, ci, l->w, co, acc);
+			ojzdl_head_scale_mxu2(acc, m, co, l->q, l->scale, y->f32 + px * co);
 		}
 		return;
 	}
@@ -1210,34 +1241,64 @@ static void upsample(const layer_t *l, const blob_t *x, blob_t *y)
 			       x->i8 + ((size_t)iy * x->w + ix) * x->c, (size_t)x->c);
 }
 
-/* [fmt: Layer types] type 78, equal input widths: u = round_half_even((ua + ub) / 2) */
-static void eltwise(const ojzdl_net *n, const blob_t *a, const blob_t *b, blob_t *y)
+/* [fmt: Layer types] type 78, equal input widths: u = round_half_even((ua + ub) / 2), in C, cnt elements */
+static void eltwise_c(const int8_t *a, const int8_t *b, size_t cnt, int bits_in, int bits_out, int8_t *dst)
 {
-	int off = 1 << (a->bits - 1), hi = (1 << y->bits) - 1, yo = 1 << (y->bits - 1);
-	size_t i = 0;
-#if OJZDL_HAVE_MXU2
-	if (n->simd && a->bits <= 6 && y->bits <= 8)
-		i = ojzdl_add_mxu2(a->i8, b->i8, y->n, a->bits, y->bits, y->i8);
-#else
-	(void)n;
-#endif
-	for (; i < y->n; i++) {
-		int s2 = a->i8[i] + b->i8[i] + 2 * off, k = s2 >> 1;
+	int off = 1 << (bits_in - 1), hi = (1 << bits_out) - 1, yo = 1 << (bits_out - 1);
+	size_t i;
+	for (i = 0; i < cnt; i++) {
+		int s2 = a[i] + b[i] + 2 * off, k = s2 >> 1;
 		int u = k + ((s2 & 1) & (k & 1));
 		if (u > hi)
 			u = hi;
-		y->i8[i] = (int8_t)(u - yo);
+		dst[i] = (int8_t)(u - yo);
 	}
+}
+
+static void eltwise(const ojzdl_net *n, const blob_t *a, const blob_t *b, blob_t *y)
+{
+	size_t px, npx = (size_t)y->h * y->w, c = (size_t)y->c, done = 0;
+	if (y->ps == c) {
+#if OJZDL_HAVE_MXU2
+		if (n->simd && a->bits <= 6 && y->bits <= 8)
+			done = ojzdl_add_mxu2(a->i8, b->i8, y->n, a->bits, y->bits, y->i8);
+#else
+		(void)n;
+#endif
+		eltwise_c(a->i8 + done, b->i8 + done, y->n - done, a->bits, y->bits, y->i8 + done);
+		return;
+	}
+	/* written into a concat in place [plan_memory]: output pixels y->ps apart */
+#if OJZDL_HAVE_MXU2
+	if (n->simd && a->bits <= 6 && y->bits <= 8)
+		done = ojzdl_add_rows_mxu2(a->i8, b->i8, npx, c, a->bits, y->bits, y->i8, y->ps);
+#endif
+	if (done < c)
+		for (px = 0; px < npx; px++)
+			eltwise_c(a->i8 + px * c + done, b->i8 + px * c + done, c - done, a->bits, y->bits,
+			          y->i8 + px * y->ps + done);
 }
 
 static void concat(const ojzdl_net *n, const layer_t *l, blob_t *y)
 {
 	size_t px, npx = (size_t)y->h * y->w;
 	int k, off = 0;
+#if OJZDL_HAVE_MXU2
+	if (n->simd) {
+		for (k = 0; k < l->nb; k++) {
+			const blob_t *b = &n->B[l->bottom[k]];
+			if (b->cat < 0) /* else its producer already wrote it here [plan_memory] */
+				ojzdl_copy_rows_mxu2(y->i8 + off, (size_t)y->c, b->i8, (size_t)b->c, (size_t)b->c, npx);
+			off += b->c;
+		}
+		return;
+	}
+#endif
 	for (k = 0; k < l->nb; k++) {
 		const blob_t *b = &n->B[l->bottom[k]];
-		for (px = 0; px < npx; px++)
-			memcpy(y->i8 + px * y->c + off, b->i8 + px * b->c, (size_t)b->c);
+		if (b->cat < 0)
+			for (px = 0; px < npx; px++)
+				memcpy(y->i8 + px * y->c + off, b->i8 + px * b->c, (size_t)b->c);
 		off += b->c;
 	}
 }
@@ -1275,15 +1336,15 @@ static size_t layer_scratch(const ojzdl_net *n, const layer_t *l)
 	case T_PW_POOL:
 		return (size_t)2 * x->w * y->c;
 	case T_HEAD: case T_HEAD8:
-		return OJZDL_HAVE_MXU2 && l->simd ? (size_t)x->h * x->w * y->c * sizeof(int32_t) : 0;
+		return OJZDL_HAVE_MXU2 && l->simd ? (size_t)HEAD_CHUNK * y->c * sizeof(int32_t) : 0;
 	case T_PW8:
 		return OJZDL_HAVE_MXU2 && l->simd ? (size_t)PW8_CHUNK * y->c * sizeof(int32_t) : 0;
 	case T_DW:
 		return OJZDL_HAVE_MXU2 && l->simd
-			? (size_t)(x->h + l->p[8] + l->p[9]) * (x->w + l->p[10] + l->p[11]) * x->c : 0;
+			? 3 * ALIGN16((size_t)(x->w + l->p[10] + l->p[11]) * (size_t)x->c) : 0;
 	case T_CONV_FIRST:
 		return OJZDL_HAVE_MXU2 && l->simd
-			? ALIGN16((size_t)(x->h + l->p[8] + l->p[9]) * (x->w + l->p[10] + l->p[11]) * x->c + 16)
+			? 3 * ALIGN16((size_t)(x->w + l->p[10] + l->p[11]) * (size_t)x->c + 16)
 			  + 4 * (size_t)y->c * sizeof(int16_t) /* < 4 tail pixels */
 			: 0;
 	default:
@@ -1291,8 +1352,46 @@ static size_t layer_scratch(const ojzdl_net *n, const layer_t *l)
 	}
 }
 
+/* Concat inputs written in place: a 1x1 (53) or eltwise (78) output whose only reader
+ * is a concat lives inside the concat's output, at its channel offset with the concat's pixel
+ * stride, so its producer writes it there and the concat copies only its other inputs. Not with
+ * keep_all, so that ojzdl_blob sees every blob whole. start[] = producing layer per blob. */
+static void plan_concat_in_place(ojzdl_net *n, const int *start)
+{
+	int i, k, t, *readers;
+	for (i = 0; i < n->nblobs; i++) {
+		n->B[i].cat = -1;
+		n->B[i].cat_off = 0;
+		n->B[i].ps = (size_t)n->B[i].c;
+	}
+	if (n->keep_all || !(readers = calloc((size_t)n->nblobs, sizeof(int))))
+		return;
+	for (i = 0; i < n->nlayers; i++)
+		for (t = 0; t < n->L[i].nb; t++)
+			readers[n->L[i].bottom[t]]++;
+	for (i = 0; i < n->nlayers; i++) {
+		const layer_t *l = &n->L[i];
+		size_t off = 0;
+		if (l->type != T_CONCAT)
+			continue;
+		for (k = 0; k < l->nb; k++) {
+			int bi = l->bottom[k], p = start[bi]; /* its producer: start[] is not extended yet */
+			blob_t *b = &n->B[bi];
+			if (p >= 0 && n->L[p].top[0] == bi && (n->L[p].type == T_PW || n->L[p].type == T_ELTWISE) &&
+			    readers[bi] == 1 && b->owner == bi && bi != n->out_blob) {
+				b->cat = l->top[0];
+				b->cat_off = off;
+				b->ps = (size_t)n->B[l->top[0]].c;
+			}
+			off += (size_t)b->c;
+		}
+	}
+	free(readers);
+}
+
 /* Place every owner blob in one arena: blob b lives from its producing layer
  * to its last reader (to the end for the output, or for all with keep_all);
+ * a concat output from its first input written in place [plan_concat_in_place];
  * first fit by offset among blobs whose lifetimes overlap. Touch it all once
  * so no frame takes a page fault. */
 static int plan_memory(ojzdl_net *n)
@@ -1301,6 +1400,7 @@ static int plan_memory(ojzdl_net *n)
 	int *start = malloc((size_t)nb * sizeof(int)), *end = malloc((size_t)nb * sizeof(int));
 	size_t *off = malloc((size_t)nb * sizeof(size_t)), *sz = malloc((size_t)nb * sizeof(size_t));
 	size_t total = 0, scr = 0;
+	void *mem;
 	int rc = -1;
 
 	if (!start || !end || !off || !sz)
@@ -1319,16 +1419,20 @@ static int plan_memory(ojzdl_net *n)
 		if (l->type != T_INPUT && l->type != T_SPLIT)
 			start[l->top[0]] = i;
 	}
+	plan_concat_in_place(n, start);
+	for (i = 0; i < nb; i++) /* a concat output is live from its first in-place input's producer */
+		if (n->B[i].cat >= 0 && start[i] < start[n->B[i].cat])
+			start[n->B[i].cat] = start[i];
 	for (i = 0; i < nb; i++) {
 		blob_t *b = &n->B[i];
-		if (start[i] == -2 || b->owner != i)
+		if (start[i] == -2 || b->owner != i || b->cat >= 0)
 			continue;
 		end[i] = (n->keep_all || i == n->out_blob || b->last_use < start[i]) ? n->nlayers : b->last_use;
 		off[i] = 0;
 		do { /* first fit: bump past any placed, live-overlapping blob in the way */
 			moved = 0;
 			for (j = 0; j < i; j++) {
-				if (start[j] == -2 || n->B[j].owner != j)
+				if (start[j] == -2 || n->B[j].owner != j || n->B[j].cat >= 0)
 					continue;
 				if (start[j] > end[i] || start[i] > end[j])
 					continue;
@@ -1341,10 +1445,18 @@ static int plan_memory(ojzdl_net *n)
 		if (off[i] + ALIGN16(sz[i]) > total)
 			total = off[i] + ALIGN16(sz[i]);
 	}
+	n->ran = 0; /* the old output goes with the old arena */
 	free(n->arena);
 	free(n->scratch);
-	n->arena = malloc(total + 16);
-	n->scratch = scr ? malloc(scr + 16) : NULL;
+	/* Aligned: scratch (the depthwise / first-conv ring rows) came straight from malloc, 8-byte
+	 * aligned at an offset that moved with the binary's size, so 16-byte tap loads could split
+	 * across 32-byte cache lines (yolov5 forward up to 0.7 ms slower on a T31N). 64 covers both. */
+	n->arena = NULL;
+	n->scratch = NULL;
+	if (posix_memalign(&mem, 64, total + 16) == 0)
+		n->arena = mem;
+	if (scr && posix_memalign(&mem, 64, scr + 16) == 0)
+		n->scratch = mem;
 	if (!n->arena || (scr && !n->scratch))
 		goto out;
 	memset(n->arena, 0, total + 16);
@@ -1355,10 +1467,17 @@ static int plan_memory(ojzdl_net *n)
 	for (i = 0; i < nb; i++) {
 		blob_t *b = &n->B[i];
 		uint8_t *base = (uint8_t *)ALIGN16((size_t)n->arena);
-		if (start[i] == -2 || b->owner != i)
+		if (start[i] == -2 || b->owner != i || b->cat >= 0)
 			continue;
 		b->i8 = b->bits ? (int8_t *)(base + off[i]) : NULL;
 		b->f32 = b->bits ? NULL : (float *)(void *)(base + off[i]);
+	}
+	for (i = 0; i < nb; i++) { /* concat inputs written in place */
+		blob_t *b = &n->B[i];
+		if (b->cat >= 0) {
+			b->i8 = n->B[b->cat].i8 + b->cat_off;
+			b->f32 = NULL;
+		}
 	}
 	for (i = 0; i < nb; i++) { /* split tops alias their owner */
 		blob_t *b = &n->B[i];
@@ -1415,7 +1534,7 @@ int ojzdl_forward(ojzdl_net *n)
 		switch (l->type) {
 		case T_CONV_FIRST: conv_first(n, l, x, y); break;
 		case T_DW: case T_DW8: conv_dw(n, l, x, y); break;
-		case T_PW: case T_PW8: conv_pw(n, l, x, y->i8, y->bits); break;
+		case T_PW: case T_PW8: conv_pw(n, l, x, y->i8, y->ps, y->bits); break;
 		case T_PW_POOL: {
 			/* [fmt: Layer types] conv -> requant -> 2x2/2 max-pool */
 			/* two input rows at a time: conv into scratch, pool into one output row */
@@ -1425,7 +1544,7 @@ int ojzdl_forward(ojzdl_net *n)
 			rows.h = 2;
 			for (oy = 0; oy < y->h; oy++) {
 				rows.i8 = x->i8 + (size_t)2 * oy * x->w * x->c;
-				conv_pw(n, l, &rows, tmp, y->bits);
+				conv_pw(n, l, &rows, tmp, (size_t)y->c, y->bits);
 				pool_row(n, tmp, tmp + (size_t)x->w * y->c, x->w, y->c, y->i8 + (size_t)oy * y->w * y->c);
 			}
 			break;
@@ -1466,7 +1585,7 @@ int ojzdl_blob(const ojzdl_net *n, int blob, int *h, int *w, int *c, int *bits,
 	if (blob < 0 || blob >= n->nblobs)
 		return -1;
 	b = &n->B[blob];
-	if (!b->i8 && !b->f32)
+	if ((!b->i8 && !b->f32) || b->cat >= 0) /* in place in a concat: use ojzdl_keep_blobs */
 		return -1;
 	*h = b->h; *w = b->w; *c = b->c; *bits = b->bits;
 	*i8 = n->B[b->owner].i8; *f32 = n->B[b->owner].f32;
