@@ -23,6 +23,35 @@
 /* Per-SoC caps (defined in hal_caps.c) */
 extern const rss_hal_caps_t g_hal_caps;
 
+/*
+ * Refuse "hand this knob back to the tuning file".
+ *
+ * IMP has no auto/manual op_type on any of these modules -- a tuning value is
+ * simply the value -- so there is no curve to hand back and nothing for
+ * RSS_ISP_AUTO to mean. hal_isp_get_knob_caps says so, reporting has_auto false
+ * for every row, and this is what makes that answer true rather than advisory:
+ * the same layer that publishes the capability enforces it.
+ *
+ * The alternative is not "the request is ignored". RSS_ISP_AUTO is INT_MIN, and
+ * every setter here starts by clamping, so without this the sentinel would
+ * arrive as a perfectly ordinary 0 -- a `set-saturation auto` answering ok with
+ * a greyscale image. ae_comp would be worse: it takes a bare int and would hand
+ * INT_MIN straight to the SDK.
+ *
+ * RSS_ERR_INVAL rather than NOTSUP: the knob exists, and it is the value that
+ * is refused, as a backend with auto modes refuses auto on a knob that has
+ * none. A caller asking "does this knob take the word" should get one answer
+ * across backends, and it should come from caps rather than from a failed
+ * write either way.
+ *
+ * Expands to a return, hence the shouting name.
+ */
+#define HAL_ISP_REFUSE_AUTO(val)                                                                   \
+    do {                                                                                           \
+        if ((val) == RSS_ISP_AUTO)                                                                 \
+            return RSS_ERR_INVAL;                                                                  \
+    } while (0)
+
 /* ================================================================
  * BASIC IMAGE CONTROLS: brightness, contrast, saturation, sharpness
  *
@@ -33,6 +62,7 @@ extern const rss_hal_caps_t g_hal_caps;
 int hal_isp_set_brightness(void *ctx, int val)
 {
     (void)ctx;
+    HAL_ISP_REFUSE_AUTO(val);
     uint8_t v = hal_clamp_u8(val);
 #if defined(HAL_ISP_PTR_ARGS)
     return IMP_ISP_Tuning_SetBrightness(IMPVI_MAIN, &v);
@@ -44,6 +74,7 @@ int hal_isp_set_brightness(void *ctx, int val)
 int hal_isp_set_contrast(void *ctx, int val)
 {
     (void)ctx;
+    HAL_ISP_REFUSE_AUTO(val);
     uint8_t v = hal_clamp_u8(val);
 #if defined(HAL_ISP_PTR_ARGS)
     return IMP_ISP_Tuning_SetContrast(IMPVI_MAIN, &v);
@@ -55,6 +86,7 @@ int hal_isp_set_contrast(void *ctx, int val)
 int hal_isp_set_saturation(void *ctx, int val)
 {
     (void)ctx;
+    HAL_ISP_REFUSE_AUTO(val);
     uint8_t v = hal_clamp_u8(val);
 #if defined(HAL_ISP_PTR_ARGS)
     return IMP_ISP_Tuning_SetSaturation(IMPVI_MAIN, &v);
@@ -66,6 +98,7 @@ int hal_isp_set_saturation(void *ctx, int val)
 int hal_isp_set_sharpness(void *ctx, int val)
 {
     (void)ctx;
+    HAL_ISP_REFUSE_AUTO(val);
     uint8_t v = hal_clamp_u8(val);
 #if defined(HAL_ISP_PTR_ARGS)
     return IMP_ISP_Tuning_SetSharpness(IMPVI_MAIN, &v);
@@ -84,6 +117,7 @@ int hal_isp_set_sharpness(void *ctx, int val)
 int hal_isp_set_hue(void *ctx, int val)
 {
     (void)ctx;
+    HAL_ISP_REFUSE_AUTO(val);
     uint8_t v = hal_clamp_u8(val);
 #if defined(HAL_ISP_PTR_ARGS)
     /* Gen3: T32/T40/T41 */
@@ -614,6 +648,7 @@ int hal_isp_get_exposure(void *ctx, rss_exposure_t *exposure)
 int hal_isp_set_sinter_strength(void *ctx, int val)
 {
     (void)ctx;
+    HAL_ISP_REFUSE_AUTO(val);
     uint8_t v = hal_clamp_u8(val);
 
     if (!g_hal_caps.has_sinter)
@@ -638,6 +673,7 @@ int hal_isp_set_sinter_strength(void *ctx, int val)
 int hal_isp_set_temper_strength(void *ctx, int val)
 {
     (void)ctx;
+    HAL_ISP_REFUSE_AUTO(val);
     uint8_t v = hal_clamp_u8(val);
 
     if (!g_hal_caps.has_temper)
@@ -687,6 +723,7 @@ int hal_isp_set_defog(void *ctx, int enable)
 int hal_isp_set_dpc_strength(void *ctx, int val)
 {
     (void)ctx;
+    HAL_ISP_REFUSE_AUTO(val);
     uint8_t v = hal_clamp_u8(val);
 
     if (!g_hal_caps.has_dpc)
@@ -710,6 +747,7 @@ int hal_isp_set_dpc_strength(void *ctx, int val)
 int hal_isp_set_drc_strength(void *ctx, int val)
 {
     (void)ctx;
+    HAL_ISP_REFUSE_AUTO(val);
     uint8_t v = hal_clamp_u8(val);
 
     if (!g_hal_caps.has_drc)
@@ -734,6 +772,7 @@ int hal_isp_set_drc_strength(void *ctx, int val)
 int hal_isp_set_ae_comp(void *ctx, int val)
 {
     (void)ctx;
+    HAL_ISP_REFUSE_AUTO(val);
 
 #if defined(PLATFORM_T20) || defined(PLATFORM_T23) || defined(PLATFORM_T30) || defined(PLATFORM_T31)
     return IMP_ISP_Tuning_SetAeComp(val);
@@ -798,6 +837,7 @@ int hal_isp_set_max_dgain(void *ctx, int gain)
 int hal_isp_set_highlight_depress(void *ctx, int val)
 {
     (void)ctx;
+    HAL_ISP_REFUSE_AUTO(val);
     uint8_t v = hal_clamp_u8(val);
 
 #if defined(PLATFORM_T20) || defined(PLATFORM_T21) || defined(PLATFORM_T23) ||                     \
@@ -819,64 +859,80 @@ int hal_isp_set_highlight_depress(void *ctx, int val)
  * adds IMPVI_NUM as the first parameter.
  * ================================================================ */
 
-int hal_isp_get_brightness(void *ctx, uint8_t *val)
+int hal_isp_get_brightness(void *ctx, int *val)
 {
     (void)ctx;
     if (!val)
         return RSS_ERR_INVAL;
-#if defined(HAL_ISP_PTR_ARGS)
-    return IMP_ISP_Tuning_GetBrightness(IMPVI_MAIN, val);
-#else
+    /* IMP reports these as one byte; the HAL publishes an int so that a
+     * knob with a signed or wider native range can use the same shape. */
     unsigned char v;
-    int ret = IMP_ISP_Tuning_GetBrightness(&v);
-    *val = v;
-    return ret;
+    int ret;
+#if defined(HAL_ISP_PTR_ARGS)
+    ret = IMP_ISP_Tuning_GetBrightness(IMPVI_MAIN, &v);
+#else
+    ret = IMP_ISP_Tuning_GetBrightness(&v);
 #endif
+    if (ret == 0)
+        *val = v;
+    return ret;
 }
 
-int hal_isp_get_contrast(void *ctx, uint8_t *val)
+int hal_isp_get_contrast(void *ctx, int *val)
 {
     (void)ctx;
     if (!val)
         return RSS_ERR_INVAL;
-#if defined(HAL_ISP_PTR_ARGS)
-    return IMP_ISP_Tuning_GetContrast(IMPVI_MAIN, val);
-#else
+    /* IMP reports these as one byte; the HAL publishes an int so that a
+     * knob with a signed or wider native range can use the same shape. */
     unsigned char v;
-    int ret = IMP_ISP_Tuning_GetContrast(&v);
-    *val = v;
-    return ret;
+    int ret;
+#if defined(HAL_ISP_PTR_ARGS)
+    ret = IMP_ISP_Tuning_GetContrast(IMPVI_MAIN, &v);
+#else
+    ret = IMP_ISP_Tuning_GetContrast(&v);
 #endif
+    if (ret == 0)
+        *val = v;
+    return ret;
 }
 
-int hal_isp_get_saturation(void *ctx, uint8_t *val)
+int hal_isp_get_saturation(void *ctx, int *val)
 {
     (void)ctx;
     if (!val)
         return RSS_ERR_INVAL;
-#if defined(HAL_ISP_PTR_ARGS)
-    return IMP_ISP_Tuning_GetSaturation(IMPVI_MAIN, val);
-#else
+    /* IMP reports these as one byte; the HAL publishes an int so that a
+     * knob with a signed or wider native range can use the same shape. */
     unsigned char v;
-    int ret = IMP_ISP_Tuning_GetSaturation(&v);
-    *val = v;
-    return ret;
+    int ret;
+#if defined(HAL_ISP_PTR_ARGS)
+    ret = IMP_ISP_Tuning_GetSaturation(IMPVI_MAIN, &v);
+#else
+    ret = IMP_ISP_Tuning_GetSaturation(&v);
 #endif
+    if (ret == 0)
+        *val = v;
+    return ret;
 }
 
-int hal_isp_get_sharpness(void *ctx, uint8_t *val)
+int hal_isp_get_sharpness(void *ctx, int *val)
 {
     (void)ctx;
     if (!val)
         return RSS_ERR_INVAL;
-#if defined(HAL_ISP_PTR_ARGS)
-    return IMP_ISP_Tuning_GetSharpness(IMPVI_MAIN, val);
-#else
+    /* IMP reports these as one byte; the HAL publishes an int so that a
+     * knob with a signed or wider native range can use the same shape. */
     unsigned char v;
-    int ret = IMP_ISP_Tuning_GetSharpness(&v);
-    *val = v;
-    return ret;
+    int ret;
+#if defined(HAL_ISP_PTR_ARGS)
+    ret = IMP_ISP_Tuning_GetSharpness(IMPVI_MAIN, &v);
+#else
+    ret = IMP_ISP_Tuning_GetSharpness(&v);
 #endif
+    if (ret == 0)
+        *val = v;
+    return ret;
 }
 
 /* ================================================================
@@ -885,22 +941,148 @@ int hal_isp_get_sharpness(void *ctx, uint8_t *val)
  * Only present on T23, T31, T32, T40, T41.
  * ================================================================ */
 
-int hal_isp_get_hue(void *ctx, uint8_t *val)
+int hal_isp_get_hue(void *ctx, int *val)
 {
     (void)ctx;
     if (!val)
         return RSS_ERR_INVAL;
-#if defined(HAL_ISP_PTR_ARGS)
-    return IMP_ISP_Tuning_GetBcshHue(IMPVI_MAIN, val);
-#elif defined(PLATFORM_T23) || defined(PLATFORM_T31)
+#if defined(HAL_ISP_PTR_ARGS) || defined(PLATFORM_T23) || defined(PLATFORM_T31)
+    /* IMP reports this as one byte; the HAL publishes an int so that a knob
+     * with a signed or wider native range can use the same shape. */
     unsigned char v;
-    int ret = IMP_ISP_Tuning_GetBcshHue(&v);
-    *val = v;
+    int ret;
+#if defined(HAL_ISP_PTR_ARGS)
+    ret = IMP_ISP_Tuning_GetBcshHue(IMPVI_MAIN, &v);
+#else
+    ret = IMP_ISP_Tuning_GetBcshHue(&v);
+#endif
+    if (ret == 0)
+        *val = v;
     return ret;
 #else
     (void)val;
     return RSS_ERR_NOTSUP;
 #endif
+}
+
+/* ================================================================
+ * KNOB CAPABILITIES
+ * ================================================================ */
+
+/*
+ * What each knob accepts on this family, in IMP's own units.
+ *
+ * Which is 0..255 with 128 as the neutral for nearly all of them -- IMP takes
+ * an unsigned char and hal_clamp_u8 is the gate -- so on Ingenic the numbers a
+ * config carries mean exactly what they always did. A backend whose hardware
+ * works in other units (SigmaStar's) publishes those instead. Publishing the
+ * range here too is the point: a client should not have to know which SoC it
+ * is talking to in order to draw the right control.
+ *
+ * Three rows are not 0..255 and it matters:
+ *
+ *  - highlight_depress and backlight_comp are strengths whose neutral is off
+ *    rather than the midpoint, so a client that centres its control on the
+ *    neutral gets these right only if told.
+ *  - backlight_comp is 0..10. Nothing in IMP enforces that -- the setter
+ *    clamps to a full uint32 -- but the vendor documents the range and
+ *    raptor's schema has always said 0..10, so it stays the published answer
+ *    rather than being widened by accident on the way through here.
+ *
+ * ae_comp is absent: IMP_ISP_Tuning_SetAeComp takes a bare int with no
+ * documented bound, and inventing one here would be a guess wearing the
+ * clothes of a capability.
+ */
+static const struct {
+    const char *key;
+    int min, max, neutral;
+} imp_knob_caps[] = {
+    {"brightness", 0, 255, 128},
+    {"contrast", 0, 255, 128},
+    {"saturation", 0, 255, 128},
+    {"sharpness", 0, 255, 128},
+    {"hue", 0, 255, 128},
+    {"sinter", 0, 255, 128},
+    {"temper", 0, 255, 128},
+    {"dpc_strength", 0, 255, 128},
+    {"drc_strength", 0, 255, 128},
+    {"defog_strength", 0, 255, 128},
+    {"highlight_depress", 0, 255, 0},
+    {"backlight_comp", 0, 10, 0},
+};
+
+/*
+ * Whether this build can set a knob: the same conditions as its setter above,
+ * the platform guard and the g_hal_caps flag it checks, kept side by side with
+ * them. A knob whose setter answers NOTSUP has no caps either, so a client is
+ * not offered a control the camera refuses: hue on T10, T20, T21 and T30, and
+ * seven knobs on T32, T33, T40 and T41. A name not listed here has no caps.
+ * tests/test_isp_imp.c holds the two together on every platform.
+ */
+static bool imp_knob_settable(const char *key)
+{
+    if (strcmp(key, "brightness") == 0 || strcmp(key, "contrast") == 0 ||
+        strcmp(key, "saturation") == 0 || strcmp(key, "sharpness") == 0)
+        return true;
+#if defined(HAL_ISP_PTR_ARGS) || defined(PLATFORM_T23) || defined(PLATFORM_T31)
+    if (strcmp(key, "hue") == 0)
+        return true;
+#endif
+#if defined(PLATFORM_T20) || defined(PLATFORM_T21) || defined(PLATFORM_T23) ||                     \
+    defined(PLATFORM_T30) || defined(PLATFORM_T31)
+    if (strcmp(key, "sinter") == 0)
+        return g_hal_caps.has_sinter;
+    if (strcmp(key, "temper") == 0)
+        return g_hal_caps.has_temper;
+    if (strcmp(key, "highlight_depress") == 0)
+        return true;
+#endif
+#if defined(PLATFORM_T23) || defined(PLATFORM_T31)
+    if (strcmp(key, "dpc_strength") == 0)
+        return g_hal_caps.has_dpc;
+    if (strcmp(key, "defog_strength") == 0)
+        return g_hal_caps.has_defog;
+    if (strcmp(key, "backlight_comp") == 0)
+        return true;
+#endif
+#if defined(PLATFORM_T21) || defined(PLATFORM_T23) || defined(PLATFORM_T31)
+    if (strcmp(key, "drc_strength") == 0)
+        return g_hal_caps.has_drc;
+#endif
+    return false;
+}
+
+int hal_isp_get_knob_caps(void *ctx, const char *name, rss_isp_knob_t *caps)
+{
+    size_t i;
+
+    (void)ctx;
+    if (!name || !caps)
+        return RSS_ERR_INVAL;
+
+    for (i = 0; i < sizeof(imp_knob_caps) / sizeof(imp_knob_caps[0]); i++) {
+        if (strcmp(imp_knob_caps[i].key, name) != 0)
+            continue;
+        if (!imp_knob_settable(name))
+            return RSS_ERR_NOTSUP;
+
+        caps->min = imp_knob_caps[i].min;
+        caps->max = imp_knob_caps[i].max;
+        caps->neutral = imp_knob_caps[i].neutral;
+        /*
+         * IMP has no auto/manual op_type on any of these: a tuning value is
+         * simply the value. So there is no curve to hand back and nothing for
+         * RSS_ISP_AUTO to mean -- which is a real difference from SigmaStar
+         * and one a client is better off being told than inferring.
+         */
+        caps->has_auto = false;
+        /* Nor a per-module enable that a tuning file can clear. */
+        caps->enabled = true;
+        caps->overridden = false;
+        return RSS_OK;
+    }
+
+    return RSS_ERR_NOTSUP;
 }
 
 /* ================================================================
@@ -1293,7 +1475,7 @@ int hal_isp_set_module_control(void *ctx, uint32_t modules)
  * Gen3 uses GetModule_Ratio instead.
  * ================================================================ */
 
-int hal_isp_get_sinter_strength(void *ctx, uint8_t *val)
+int hal_isp_get_sinter_strength(void *ctx, int *val)
 {
     (void)ctx;
     if (!val)
@@ -1304,7 +1486,7 @@ int hal_isp_get_sinter_strength(void *ctx, uint8_t *val)
     return RSS_ERR_NOTSUP;
 }
 
-int hal_isp_get_temper_strength(void *ctx, uint8_t *val)
+int hal_isp_get_temper_strength(void *ctx, int *val)
 {
     (void)ctx;
     if (!val)
@@ -1315,7 +1497,7 @@ int hal_isp_get_temper_strength(void *ctx, uint8_t *val)
     return RSS_ERR_NOTSUP;
 }
 
-int hal_isp_get_defog_strength(void *ctx, uint8_t *val)
+int hal_isp_get_defog_strength(void *ctx, int *val)
 {
     (void)ctx;
     if (!val)
@@ -1325,7 +1507,13 @@ int hal_isp_get_defog_strength(void *ctx, uint8_t *val)
         return RSS_ERR_NOTSUP;
 
 #if defined(PLATFORM_T23) || defined(PLATFORM_T31)
-    return IMP_ISP_Tuning_GetDefog_Strength(val);
+    {
+        uint8_t v;
+        int ret = IMP_ISP_Tuning_GetDefog_Strength(&v);
+        if (ret == 0)
+            *val = v;
+        return ret;
+    }
 #else
     (void)val;
     return RSS_ERR_NOTSUP;
@@ -1335,6 +1523,7 @@ int hal_isp_get_defog_strength(void *ctx, uint8_t *val)
 int hal_isp_set_defog_strength(void *ctx, int val)
 {
     (void)ctx;
+    HAL_ISP_REFUSE_AUTO(val);
     uint8_t v = hal_clamp_u8(val);
 
     if (!g_hal_caps.has_defog)
@@ -1348,7 +1537,7 @@ int hal_isp_set_defog_strength(void *ctx, int val)
 #endif
 }
 
-int hal_isp_get_dpc_strength(void *ctx, uint8_t *val)
+int hal_isp_get_dpc_strength(void *ctx, int *val)
 {
     (void)ctx;
     if (!val)
@@ -1359,7 +1548,7 @@ int hal_isp_get_dpc_strength(void *ctx, uint8_t *val)
     int ret = IMP_ISP_Tuning_GetDPC_Strength(&ratio);
     if (ret != 0)
         return ret;
-    *val = (uint8_t)ratio;
+    *val = (int)ratio;
     return RSS_OK;
 #else
     (void)val;
@@ -1367,7 +1556,7 @@ int hal_isp_get_dpc_strength(void *ctx, uint8_t *val)
 #endif
 }
 
-int hal_isp_get_drc_strength(void *ctx, uint8_t *val)
+int hal_isp_get_drc_strength(void *ctx, int *val)
 {
     (void)ctx;
     if (!val)
@@ -1378,7 +1567,7 @@ int hal_isp_get_drc_strength(void *ctx, uint8_t *val)
     int ret = IMP_ISP_Tuning_GetDRC_Strength(&ratio);
     if (ret != 0)
         return ret;
-    *val = (uint8_t)ratio;
+    *val = (int)ratio;
     return RSS_OK;
 #else
     (void)val;
@@ -1393,7 +1582,7 @@ int hal_isp_get_drc_strength(void *ctx, uint8_t *val)
  * Signature: GetHiLightDepress(uint32_t*)
  * ================================================================ */
 
-int hal_isp_get_highlight_depress(void *ctx, uint8_t *val)
+int hal_isp_get_highlight_depress(void *ctx, int *val)
 {
     (void)ctx;
     if (!val)
@@ -1404,7 +1593,7 @@ int hal_isp_get_highlight_depress(void *ctx, uint8_t *val)
     int ret = IMP_ISP_Tuning_GetHiLightDepress(&strength);
     if (ret != 0)
         return ret;
-    *val = (uint8_t)strength;
+    *val = (int)strength;
     return RSS_OK;
 #else
     (void)val;
@@ -1419,7 +1608,7 @@ int hal_isp_get_highlight_depress(void *ctx, uint8_t *val)
  * Signature: GetBacklightComp(uint32_t*)
  * ================================================================ */
 
-int hal_isp_get_backlight_comp(void *ctx, uint8_t *val)
+int hal_isp_get_backlight_comp(void *ctx, int *val)
 {
     (void)ctx;
     if (!val)
@@ -1430,7 +1619,7 @@ int hal_isp_get_backlight_comp(void *ctx, uint8_t *val)
     int ret = IMP_ISP_Tuning_GetBacklightComp(&strength);
     if (ret != 0)
         return ret;
-    *val = (uint8_t)strength;
+    *val = (int)strength;
     return RSS_OK;
 #else
     (void)val;
@@ -2794,6 +2983,7 @@ int hal_isp_set_awb_ct_trend(void *ctx, const void *trend)
 int hal_isp_set_backlight_comp(void *ctx, int strength)
 {
     (void)ctx;
+    HAL_ISP_REFUSE_AUTO(strength);
     uint32_t s = hal_clamp_u32(strength);
 
 #if defined(PLATFORM_T23) || defined(PLATFORM_T31)
@@ -3304,6 +3494,7 @@ int hal_isp_set_scaler_lv(void *ctx, int chn, int level)
 int hal_isp_set_brightness_n(void *ctx, int sensor_idx, int val)
 {
     (void)ctx;
+    HAL_ISP_REFUSE_AUTO(val);
     uint8_t v = hal_clamp_u8(val);
 #if defined(HAL_ISP_PTR_ARGS)
     return IMP_ISP_Tuning_SetBrightness((IMPVI_NUM)sensor_idx, &v);
@@ -3319,6 +3510,7 @@ int hal_isp_set_brightness_n(void *ctx, int sensor_idx, int val)
 int hal_isp_set_contrast_n(void *ctx, int sensor_idx, int val)
 {
     (void)ctx;
+    HAL_ISP_REFUSE_AUTO(val);
     uint8_t v = hal_clamp_u8(val);
 #if defined(HAL_ISP_PTR_ARGS)
     return IMP_ISP_Tuning_SetContrast((IMPVI_NUM)sensor_idx, &v);
@@ -3334,6 +3526,7 @@ int hal_isp_set_contrast_n(void *ctx, int sensor_idx, int val)
 int hal_isp_set_saturation_n(void *ctx, int sensor_idx, int val)
 {
     (void)ctx;
+    HAL_ISP_REFUSE_AUTO(val);
     uint8_t v = hal_clamp_u8(val);
 #if defined(HAL_ISP_PTR_ARGS)
     return IMP_ISP_Tuning_SetSaturation((IMPVI_NUM)sensor_idx, &v);
@@ -3349,6 +3542,7 @@ int hal_isp_set_saturation_n(void *ctx, int sensor_idx, int val)
 int hal_isp_set_sharpness_n(void *ctx, int sensor_idx, int val)
 {
     (void)ctx;
+    HAL_ISP_REFUSE_AUTO(val);
     uint8_t v = hal_clamp_u8(val);
 #if defined(HAL_ISP_PTR_ARGS)
     return IMP_ISP_Tuning_SetSharpness((IMPVI_NUM)sensor_idx, &v);
@@ -3364,6 +3558,7 @@ int hal_isp_set_sharpness_n(void *ctx, int sensor_idx, int val)
 int hal_isp_set_hue_n(void *ctx, int sensor_idx, int val)
 {
     (void)ctx;
+    HAL_ISP_REFUSE_AUTO(val);
     uint8_t v = hal_clamp_u8(val);
 #if defined(HAL_ISP_PTR_ARGS)
     return IMP_ISP_Tuning_SetBcshHue((IMPVI_NUM)sensor_idx, &v);
@@ -3543,6 +3738,7 @@ int hal_isp_set_antiflicker_n(void *ctx, int sensor_idx, rss_antiflicker_t mode)
 int hal_isp_set_sinter_strength_n(void *ctx, int sensor_idx, int val)
 {
     (void)ctx;
+    HAL_ISP_REFUSE_AUTO(val);
     uint8_t v = hal_clamp_u8(val);
     /* Sinter only on T20-T31; T32/T40/T41 use SetModule_Ratio instead */
 #if defined(HAL_T23_MULTICAM)
@@ -3562,6 +3758,7 @@ int hal_isp_set_sinter_strength_n(void *ctx, int sensor_idx, int val)
 int hal_isp_set_temper_strength_n(void *ctx, int sensor_idx, int val)
 {
     (void)ctx;
+    HAL_ISP_REFUSE_AUTO(val);
     uint8_t v = hal_clamp_u8(val);
     /* Temper only on T20-T31; T32/T40/T41 use SetModule_Ratio instead */
 #if defined(HAL_T23_MULTICAM)
@@ -3581,6 +3778,7 @@ int hal_isp_set_temper_strength_n(void *ctx, int sensor_idx, int val)
 int hal_isp_set_ae_comp_n(void *ctx, int sensor_idx, int val)
 {
     (void)ctx;
+    HAL_ISP_REFUSE_AUTO(val);
     /* AeComp only on T20/T23/T30/T31; not on T32/T40/T41 */
 #if defined(HAL_T23_MULTICAM)
     return IMP_ISP_MultiCamera_Tuning_SetAeComp((IMPVI_NUM)sensor_idx, val);

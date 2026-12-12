@@ -17,6 +17,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <errno.h>
+#include <limits.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -625,6 +626,76 @@ typedef enum {
     RSS_ANTIFLICKER_60HZ = 2,
 } rss_antiflicker_t;
 
+/*
+ * "Hand this knob back to the tuning file."
+ *
+ * A module with an auto mode interpolates the tuner's curve across gain;
+ * writing a number replaces that curve with one constant. Both are things an
+ * operator may want, so both are sayable, and neither is spelled as a
+ * magnitude. It used to be: the neutral value 128 doubled as the request for
+ * auto, which meant the knob could not express "manual at whatever the tuner
+ * considered neutral", and -- worse -- a caller who had no opinion at all had
+ * no way to say so that differed from asking for auto.
+ *
+ * Out of band on purpose. A knob's range is the hardware's, and every one of
+ * them is a small non-negative span or a symmetric EV range, so no legal value
+ * can collide with this.
+ */
+#define RSS_ISP_AUTO INT_MIN
+
+/*
+ * What one ISP knob accepts, in the units the hardware itself uses.
+ *
+ * These were published on an abstract 0..255 with 128 as neutral, scaled into
+ * the hardware's own range underneath. That reached every hardware value but
+ * could not round-trip, because 256 inputs do not map one-to-one onto a range
+ * of 101 or 41: brightness set to 140 read back 138, ae_comp set to 140 read
+ * back 134. Anything that reads a value and stores it -- a config save, a
+ * slider, a home-automation entity -- therefore drifted away from what the
+ * operator actually typed, a little more on each pass.
+ *
+ * So a knob now speaks native units and states them. The range also stops
+ * being duplicated: it used to be written down once in the daemon's schema,
+ * again in the MQTT discovery table and again in the HAL, with only the HAL
+ * in a position to know.
+ */
+typedef struct {
+    int min;
+    int max;
+    /* The value meaning "as the tuning file left it". Not necessarily the
+     * midpoint: MI's own unity for a saturation field is 32 of 0..127, and for
+     * full-strength denoise it is the maximum. */
+    int neutral;
+    /* Accepts RSS_ISP_AUTO. False for a knob with no auto/manual mode, where
+     * the tuning has no curve to hand back. */
+    bool has_auto;
+    /*
+     * The module is switched on right now -- the live state, not the tuning
+     * file's.
+     *
+     * A tuning is entitled to ship a module off, and they do: Infinity6C's
+     * imx335 ships Brightness that way, and its imx415 ships Contrast. On the
+     * SigmaStar backend, naming a value for such a knob switches its module on
+     * so the value has an effect,
+     * and RSS_ISP_AUTO hands the tuner's own switch back -- so a client that
+     * sets one sees this go true, and can put it false again. Defog is the
+     * exception, its switch being published as a knob of its own.
+     *
+     * Always true where the hardware has no per-module enable for a tuning to
+     * clear, which is every Ingenic row.
+     */
+    bool enabled;
+    /*
+     * The tuning overrides this knob: a value is accepted and reads back as
+     * set, and the picture does not change, whatever the knob or the module
+     * switch is set to. Infinity6C's ColorTransEX preset does this to the knobs
+     * composed into the colour transform. A client shows such a knob as not
+     * applied. False where nothing can override a knob, which is every
+     * Ingenic row.
+     */
+    bool overridden;
+} rss_isp_knob_t;
+
 /* ================================================================
  * Capability Struct
  * ================================================================ */
@@ -963,11 +1034,11 @@ typedef struct rss_hal_ops {
     int (*isp_set_defog_strength)(void *ctx, int val);
 
     /* ISP getters (mirrors of existing setters) */
-    int (*isp_get_brightness)(void *ctx, uint8_t *val);
-    int (*isp_get_contrast)(void *ctx, uint8_t *val);
-    int (*isp_get_saturation)(void *ctx, uint8_t *val);
-    int (*isp_get_sharpness)(void *ctx, uint8_t *val);
-    int (*isp_get_hue)(void *ctx, uint8_t *val);
+    int (*isp_get_brightness)(void *ctx, int *val);
+    int (*isp_get_contrast)(void *ctx, int *val);
+    int (*isp_get_saturation)(void *ctx, int *val);
+    int (*isp_get_sharpness)(void *ctx, int *val);
+    int (*isp_get_hue)(void *ctx, int *val);
     int (*isp_get_hvflip)(void *ctx, int *hflip, int *vflip);
     int (*isp_get_running_mode)(void *ctx, rss_isp_mode_t *mode);
     int (*isp_get_sensor_fps)(void *ctx, uint32_t *fps_num, uint32_t *fps_den);
@@ -978,13 +1049,13 @@ typedef struct rss_hal_ops {
     int (*isp_get_sensor_attr)(void *ctx, uint32_t *width, uint32_t *height);
     int (*isp_get_ae_comp)(void *ctx, int *val);
     int (*isp_get_module_control)(void *ctx, uint32_t *modules);
-    int (*isp_get_sinter_strength)(void *ctx, uint8_t *val);
-    int (*isp_get_temper_strength)(void *ctx, uint8_t *val);
-    int (*isp_get_defog_strength)(void *ctx, uint8_t *val);
-    int (*isp_get_dpc_strength)(void *ctx, uint8_t *val);
-    int (*isp_get_drc_strength)(void *ctx, uint8_t *val);
-    int (*isp_get_highlight_depress)(void *ctx, uint8_t *val);
-    int (*isp_get_backlight_comp)(void *ctx, uint8_t *val);
+    int (*isp_get_sinter_strength)(void *ctx, int *val);
+    int (*isp_get_temper_strength)(void *ctx, int *val);
+    int (*isp_get_defog_strength)(void *ctx, int *val);
+    int (*isp_get_dpc_strength)(void *ctx, int *val);
+    int (*isp_get_drc_strength)(void *ctx, int *val);
+    int (*isp_get_highlight_depress)(void *ctx, int *val);
+    int (*isp_get_backlight_comp)(void *ctx, int *val);
 
     /* Sensors whose main channel the ISP driver was loaded to feed straight
      * to the encoder (IVDC, direct_mode=N on T32/T33: sensors 0..N-1).
@@ -1292,6 +1363,23 @@ typedef struct rss_hal_ops {
     int (*mem_pool_flush_cache)(void *ctx, void *ptr, uint32_t size);
     void *(*mem_pool_phys_to_virt)(void *ctx, uint32_t phys_addr);
     uint32_t (*mem_pool_virt_to_phys)(void *ctx, void *virt_addr);
+
+    /* --- ISP knob caps ---
+     *
+     * Appended at the end of the table, after every member that predates it,
+     * so those keep their offsets. */
+
+    /*
+     * What `name` will accept on this hardware and this tuning. Keyed by the
+     * name the daemon already publishes in its settable list rather than by an
+     * enum, because that list is what a client asks about and the backends
+     * carry the name on the row anyway.
+     *
+     * RSS_ERR_NOTSUP for a knob this platform does not have, which is how a
+     * caller learns the difference between "unsupported" and "supported and
+     * currently pinned to one value".
+     */
+    int (*isp_get_knob_caps)(void *ctx, const char *name, rss_isp_knob_t *caps);
 
 } rss_hal_ops_t;
 
