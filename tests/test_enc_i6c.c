@@ -720,6 +720,36 @@ static void test_qp_bounds_are_not_inverted(void)
     }
 }
 
+/*
+ * RSS_I6C_VENC_SIZE_UNIT_BITS, read by name once per context: unset is the bytes the
+ * driver was measured to count; a value in range replaces it and is logged; the
+ * name before RSS_I6C_ is not read; a value out of range warns and keeps 8.
+ */
+static uint32_t size_unit_bits_with(const char *name, const char *val)
+{
+    static infinity6c_state_t st;
+
+    memset(&st, 0, sizeof(st));
+    unsetenv("RSS_I6C_VENC_SIZE_UNIT_BITS");
+    unsetenv("RSS_VENC_SIZE_UNIT_BITS");
+    if (name)
+        setenv(name, val, 1);
+    log_reset();
+    return i6c_enc_size_unit_bits(&st);
+}
+
+static void test_the_size_unit_comes_from_its_variable(void)
+{
+    CHECK(size_unit_bits_with(NULL, NULL) == 8, "unset: want 8");
+    CHECK(size_unit_bits_with("RSS_I6C_VENC_SIZE_UNIT_BITS", "16") == 16, "16: want 16");
+    CHECK(strstr(g_log, "max picture size in units of 16 bits") != NULL, "not logged:\n%s", g_log);
+    CHECK(size_unit_bits_with("RSS_VENC_SIZE_UNIT_BITS", "16") == 8, "old name read");
+    CHECK(size_unit_bits_with("RSS_I6C_VENC_SIZE_UNIT_BITS", "0") == 8, "0: want 8");
+    CHECK(strstr(g_log, "RSS_I6C_VENC_SIZE_UNIT_BITS=0 ignored") != NULL, "no warning:\n%s", g_log);
+    unsetenv("RSS_I6C_VENC_SIZE_UNIT_BITS");
+    unsetenv("RSS_VENC_SIZE_UNIT_BITS");
+}
+
 int main(void)
 {
     test_the_sub_cascades_off_the_main();
@@ -733,6 +763,7 @@ int main(void)
     test_a_sub_larger_than_its_main_says_so();
     test_rc_modes_use_the_drivers_numbering();
     test_qp_bounds_are_not_inverted();
+    test_the_size_unit_comes_from_its_variable();
 
     if (failures) {
         printf("test_enc_i6c: %d failure(s)\n", failures);
