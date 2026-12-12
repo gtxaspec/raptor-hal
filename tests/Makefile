@@ -70,7 +70,11 @@ test: tests $(RC_BINS) test_nna_pin $(ISP_BINS) $(I6C_TESTS)
 	for t in $(ISP_BINS); do ./$$t || exit 1; done
 	for t in $(I6C_TESTS); do ./$$t || exit 1; done
 
+# The Infinity6C tests alone: they need sigmastar-mi-headers, not ingenic-headers.
+test-i6c: $(I6C_TESTS)
+	for t in $(I6C_TESTS); do ./$$t || exit 1; done
+
 clean:
 	rm -f tests tests_rc_* test_nna_pin test_isp_imp_* $(I6C_TESTS)
 
-.PHONY: test clean
+.PHONY: test test-i6c clean

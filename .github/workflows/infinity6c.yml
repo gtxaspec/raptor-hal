@@ -1,0 +1,33 @@
+name: Infinity6C
+
+# No maintainer has Infinity6C hardware, so the build is the backend's
+# guard: the ARM cross build, which runs sigmastar-mi-headers' ABI check
+# before compiling anything, and the backend's host tests (ASan, UBSan).
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  infinity6c:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Fetch sigmastar-mi-headers
+        run: git submodule update --init sigmastar-mi-headers
+
+      - name: Install the ARM cross compiler
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-arm-linux-gnueabihf
+
+      - name: Build PLATFORM=INFINITY6C (ABI check first, -Werror)
+        run: make -j"$(nproc)" PLATFORM=INFINITY6C CROSS_COMPILE=arm-linux-gnueabihf-
+
+      - name: Host tests (every I6C_TESTS suite, ASan and UBSan)
+        run: make -C tests test-i6c
