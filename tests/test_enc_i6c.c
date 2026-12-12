@@ -724,6 +724,40 @@ static void test_qp_bounds_are_not_inverted(void)
     }
 }
 
+/*
+ * RSS_I6C_VENC_BUF_DIV, read by name at each channel's attribute: a 2560x1440
+ * H.265 channel holds a quarter of a byte per pixel unset, a byte per pixel at 1;
+ * the name before RSS_I6C_ is not read.
+ */
+static unsigned int buf_size_with(const char *name, const char *val)
+{
+    rss_video_config_t cfg;
+    mi3_venc_attr_t attrib;
+
+    unsetenv("RSS_I6C_VENC_BUF_DIV");
+    unsetenv("RSS_VENC_BUF_DIV");
+    if (name)
+        setenv(name, val, 1);
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.width = 2560;
+    cfg.height = 1440;
+    cfg.rc_mode = RSS_RC_VBR;
+    i6c_enc_fill_attrib(&attrib, &cfg, MI3_VENC_MODTYPE_H265E);
+    unsetenv("RSS_I6C_VENC_BUF_DIV");
+    unsetenv("RSS_VENC_BUF_DIV");
+    return attrib.attr_h264e.buf_size;
+}
+
+static void test_the_buffer_divisor_comes_from_its_variable(void)
+{
+    unsigned int px = 2560 * 1440;
+
+    CHECK(buf_size_with(NULL, NULL) == px / 4, "unset: want %u", px / 4);
+    CHECK(buf_size_with("RSS_I6C_VENC_BUF_DIV", "1") == px, "1: want %u", px);
+    CHECK(buf_size_with("RSS_I6C_VENC_BUF_DIV", "2") == px / 2, "2: want %u", px / 2);
+    CHECK(buf_size_with("RSS_VENC_BUF_DIV", "1") == px / 4, "old name read");
+}
+
 int main(void)
 {
     test_the_sub_cascades_off_the_main();
@@ -737,6 +771,7 @@ int main(void)
     test_a_sub_larger_than_its_main_says_so();
     test_rc_modes_use_the_drivers_numbering();
     test_qp_bounds_are_not_inverted();
+    test_the_buffer_divisor_comes_from_its_variable();
 
     if (failures) {
         printf("test_enc_i6c: %d failure(s)\n", failures);

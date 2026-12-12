@@ -390,6 +390,32 @@ static void test_starting_a_cascade_sub_leaves_its_snapshot_port_at_rest(void)
     CHECK(g_port_enables == 1 && st.fs[1].enabled, "and then it runs (%d calls)", g_port_enables);
 }
 
+/*
+ * RSS_I6C_SUB_SOURCE, read by name: only "port" gives the second stream a port of
+ * its own; unset, another value or the name before RSS_I6C_ keeps the cascade.
+ */
+static bool sub_from_port_with(const char *name, const char *val)
+{
+    bool r;
+
+    unsetenv("RSS_I6C_SUB_SOURCE");
+    unsetenv("RSS_SUB_SOURCE");
+    if (name)
+        setenv(name, val, 1);
+    r = i6c_sub_from_port();
+    unsetenv("RSS_I6C_SUB_SOURCE");
+    unsetenv("RSS_SUB_SOURCE");
+    return r;
+}
+
+static void test_the_sub_source_comes_from_its_variable(void)
+{
+    CHECK(!sub_from_port_with(NULL, NULL), "unset: want the cascade");
+    CHECK(sub_from_port_with("RSS_I6C_SUB_SOURCE", "port"), "port: want a port");
+    CHECK(!sub_from_port_with("RSS_I6C_SUB_SOURCE", "cascade"), "cascade: want the cascade");
+    CHECK(!sub_from_port_with("RSS_SUB_SOURCE", "port"), "old name read");
+}
+
 int main(void)
 {
     test_unnamed_takes_the_first_that_covers();
@@ -403,6 +429,7 @@ int main(void)
     test_ring_refuses_other_values();
     test_ring_pool_failure_is_reported();
     test_starting_a_cascade_sub_leaves_its_snapshot_port_at_rest();
+    test_the_sub_source_comes_from_its_variable();
     if (failures) {
         printf("test_fs_i6c: %d failure(s)\n", failures);
         return 1;
