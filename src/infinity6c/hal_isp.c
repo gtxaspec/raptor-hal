@@ -19,9 +19,10 @@
  * channel's parameter block, set with MI_ISP_SetChnParam. That block is written
  * whole, so they are read-modify-written rather than assigned -- and it is only
  * writable while the channel is being created. A running channel refuses it
- * (-1610121208, measured), so these three are start-up settings on this part,
- * which is why they are held in the state for i6c_isp_bringup rather than
- * queued like the tuning values.
+ * (-1610121208, measured), so on the ISP path these are start-up settings,
+ * held for i6c_isp_bringup rather than queued like the tuning values.
+ * RSS_I6C_ORIENT_AT=sensor is the exception: a live flip goes to
+ * MI_SNR_SetOrien, which takes it while the pipeline runs.
  *
  * Each is queried per (device, channel), and the device index carries the SoC id
  * in its high halfword, so I6C_DEV_ID composes it as elsewhere.
@@ -2430,22 +2431,6 @@ static int i6c_isp_chn_param(infinity6c_state_t *st, mi3_isp_chn_param_t *para)
     return RSS_OK;
 }
 
-/*
- * Send the block with orientation and 3DNR as the state asks for them.
- *
- * Held rather than refused before there is a channel to write to, which is where
- * rvd applies all of this: it drives its [image] block during pipeline setup, and
- * on this backend the ISP channel is not created until the first framesource
- * channel is. i6c_isp_bringup fills the block from the same three fields, so a
- * request made early lands then instead of being lost.
- *
- * Which turns out to be the only way any of it lands: a running channel refuses
- * the write. That makes the early path the working one and a live `raptorctl rvd
- * set-hflip` the one that cannot be honoured -- so the failure explains itself
- * rather than returning a bare error, and the request is rolled back rather than
- * held for a later rebuild, since a command that reports failure and then quietly
- * takes effect minutes later is worse than one that simply fails.
- */
 bool i6c_orient_at_sensor(void)
 {
     static int at_sensor = -1;
@@ -2465,6 +2450,23 @@ bool i6c_orient_at_sensor(void)
     return at_sensor == 1;
 }
 
+/*
+ * Send the block with orientation and 3DNR as the state asks for them.
+ *
+ * Held rather than refused before there is a channel to write to, which is where
+ * rvd applies all of this: it drives its [image] block during pipeline setup, and
+ * on this backend the ISP channel is not created until the first framesource
+ * channel is. i6c_isp_bringup fills the block from the same three fields, so a
+ * request made early lands then instead of being lost.
+ *
+ * On the ISP path this is the only way a flip lands: a running channel refuses
+ * the write. A live `raptorctl rvd set-hflip` cannot be honoured there, so the
+ * failure explains itself rather than returning a bare error, and the request is
+ * rolled back rather than held for a later rebuild, since a command that reports
+ * failure and then quietly takes effect minutes later is worse than one that
+ * simply fails. RSS_I6C_ORIENT_AT=sensor does not come through here: a live flip
+ * on that path is MI_SNR_SetOrien.
+ */
 static int i6c_isp_apply_chn_param(infinity6c_state_t *st)
 {
     mi3_isp_chn_param_t para;
