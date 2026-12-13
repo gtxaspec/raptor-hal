@@ -30,10 +30,16 @@
 #define I6C_VENC_BUF_DIV_DEFAULT 4u
 #define I6C_VENC_BUF_MIN (512u * 1024u)
 
+/* True when the environment string is exactly 1, 2 or 4. */
+static inline int i6c_venc_buf_div_valid(const char *env)
+{
+    return env && env[0] && !env[1] && (env[0] == '1' || env[0] == '2' || env[0] == '4');
+}
+
 /* The divisor from its environment string: 1, 2 or 4, anything else the default. */
 static inline unsigned int i6c_venc_buf_div(const char *env)
 {
-    if (env && env[0] && !env[1] && (env[0] == '1' || env[0] == '2' || env[0] == '4'))
+    if (i6c_venc_buf_div_valid(env))
         return (unsigned int)(env[0] - '0');
     return I6C_VENC_BUF_DIV_DEFAULT;
 }

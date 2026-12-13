@@ -69,6 +69,16 @@ static int i6c_enc_codec(rss_codec_t codec, mi3_venc_type_t *out)
     }
 }
 
+/* RSS_I6C_VENC_BUF_DIV: 1, 2 or 4; any other value warns and means 4 (i6c_venc_buf.h). */
+static unsigned int i6c_enc_buf_div(void)
+{
+    const char *env = getenv("RSS_I6C_VENC_BUF_DIV");
+
+    if (env && !i6c_venc_buf_div_valid(env))
+        HAL_LOG_WARN("infinity6c: RSS_I6C_VENC_BUF_DIV=%s is not 1, 2 or 4 -- using 4", env);
+    return i6c_venc_buf_div(env);
+}
+
 /*
  * i6c_enc_fill_attrib -- the codec half of a channel attribute.
  *
@@ -82,10 +92,9 @@ static int i6c_enc_codec(rss_codec_t codec, mi3_venc_type_t *out)
 static void i6c_enc_fill_attrib(mi3_venc_attr_t *attrib, const rss_video_config_t *cfg,
                                 mi3_venc_type_t codec)
 {
-    unsigned int size =
-        i6c_venc_buf_size(cfg->width, cfg->height, cfg->buf_size,
-                          codec == MI3_VENC_MODTYPE_JPEGE || cfg->rc_mode == RSS_RC_FIXQP,
-                          i6c_venc_buf_div(getenv("RSS_I6C_VENC_BUF_DIV")));
+    unsigned int size = i6c_venc_buf_size(
+        cfg->width, cfg->height, cfg->buf_size,
+        codec == MI3_VENC_MODTYPE_JPEGE || cfg->rc_mode == RSS_RC_FIXQP, i6c_enc_buf_div());
 
     memset(attrib, 0, sizeof(*attrib));
     attrib->type = codec;

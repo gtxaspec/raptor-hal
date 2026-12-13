@@ -727,7 +727,8 @@ static void test_qp_bounds_are_not_inverted(void)
 /*
  * RSS_I6C_VENC_BUF_DIV, read by name at each channel's attribute: a 2560x1440
  * H.265 channel holds a quarter of a byte per pixel unset, a byte per pixel at 1;
- * the name before RSS_I6C_ is not read.
+ * the name before RSS_I6C_ is not read; a value other than 1, 2 and 4 is named in a
+ * warning and gives the quarter.
  */
 static unsigned int buf_size_with(const char *name, const char *val)
 {
@@ -742,6 +743,7 @@ static unsigned int buf_size_with(const char *name, const char *val)
     cfg.width = 2560;
     cfg.height = 1440;
     cfg.rc_mode = RSS_RC_VBR;
+    log_reset();
     i6c_enc_fill_attrib(&attrib, &cfg, MI3_VENC_MODTYPE_H265E);
     unsetenv("RSS_I6C_VENC_BUF_DIV");
     unsetenv("RSS_VENC_BUF_DIV");
@@ -756,6 +758,10 @@ static void test_the_buffer_divisor_comes_from_its_variable(void)
     CHECK(buf_size_with("RSS_I6C_VENC_BUF_DIV", "1") == px, "1: want %u", px);
     CHECK(buf_size_with("RSS_I6C_VENC_BUF_DIV", "2") == px / 2, "2: want %u", px / 2);
     CHECK(buf_size_with("RSS_VENC_BUF_DIV", "1") == px / 4, "old name read");
+    CHECK(g_log_len == 0, "a value it knows warned:\n%s", g_log);
+    CHECK(buf_size_with("RSS_I6C_VENC_BUF_DIV", "3") == px / 4, "3: want %u", px / 4);
+    CHECK(strstr(g_log, "RSS_I6C_VENC_BUF_DIV=3 is not 1, 2 or 4 -- using 4") != NULL,
+          "3: no warning:\n%s", g_log);
 }
 
 int main(void)

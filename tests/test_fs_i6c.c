@@ -392,7 +392,8 @@ static void test_starting_a_cascade_sub_leaves_its_snapshot_port_at_rest(void)
 
 /*
  * RSS_I6C_SUB_SOURCE, read by name: only "port" gives the second stream a port of
- * its own; unset, another value or the name before RSS_I6C_ keeps the cascade.
+ * its own; unset, another value or the name before RSS_I6C_ keeps the cascade. A
+ * value other than "port" and "cascade" is named in a warning.
  */
 static bool sub_from_port_with(const char *name, const char *val)
 {
@@ -402,6 +403,8 @@ static bool sub_from_port_with(const char *name, const char *val)
     unsetenv("RSS_SUB_SOURCE");
     if (name)
         setenv(name, val, 1);
+    g_log_len = 0;
+    g_log[0] = '\0';
     r = i6c_sub_from_port();
     unsetenv("RSS_I6C_SUB_SOURCE");
     unsetenv("RSS_SUB_SOURCE");
@@ -414,6 +417,13 @@ static void test_the_sub_source_comes_from_its_variable(void)
     CHECK(sub_from_port_with("RSS_I6C_SUB_SOURCE", "port"), "port: want a port");
     CHECK(!sub_from_port_with("RSS_I6C_SUB_SOURCE", "cascade"), "cascade: want the cascade");
     CHECK(!sub_from_port_with("RSS_SUB_SOURCE", "port"), "old name read");
+    CHECK(g_log_len == 0, "a value it knows warned:\n%s", g_log);
+    CHECK(!sub_from_port_with("RSS_I6C_SUB_SOURCE", "prot"), "prot: want the cascade");
+    CHECK(strstr(g_log, "RSS_I6C_SUB_SOURCE=prot is not cascade or port -- using cascade") != NULL,
+          "prot: no warning:\n%s", g_log);
+    CHECK(!sub_from_port_with("RSS_I6C_SUB_SOURCE", ""), "empty: want the cascade");
+    CHECK(strstr(g_log, "RSS_I6C_SUB_SOURCE= is not cascade or port") != NULL,
+          "empty: no warning:\n%s", g_log);
 }
 
 int main(void)

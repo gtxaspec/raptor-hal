@@ -1301,7 +1301,8 @@ int i6c_fs_port(const infinity6c_state_t *st, int chn)
 
 /*
  * i6c_sub_from_port -- RSS_I6C_SUB_SOURCE=port: a second video stream gets a scaler
- * port of its own, bound frame-by-frame, instead of the VENC cascade.
+ * port of its own, bound frame-by-frame, instead of the VENC cascade. `cascade`, or
+ * the variable unset, is the cascade; any other value warns and means the cascade.
  *
  * Opt-in while it is proven. The cascade is the vendor's sub-ring path, but on
  * a JL12D2 (2026-11-13) it hung after ten minutes to
@@ -1317,7 +1318,12 @@ static bool i6c_sub_from_port(void)
 {
     const char *s = getenv("RSS_I6C_SUB_SOURCE");
 
-    return s && !strcmp(s, "port");
+    if (!s || !strcmp(s, "cascade"))
+        return false;
+    if (!strcmp(s, "port"))
+        return true;
+    HAL_LOG_WARN("infinity6c: RSS_I6C_SUB_SOURCE=%s is not cascade or port -- using cascade", s);
+    return false;
 }
 
 /*
