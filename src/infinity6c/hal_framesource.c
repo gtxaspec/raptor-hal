@@ -276,15 +276,18 @@ static int i6c_snr_select(infinity6c_state_t *st, unsigned short width, unsigned
  *
  * The main encoder reads its frame out of this ring while the scaler is still
  * writing it. When the encoder starts late -- the same engine also encodes the
- * cascade sub, and every IDR -- the scaler laps it: MI counts a RewindCnt on the
- * VENC input port, the frame is lost, and the next one is an IDR. A quarter
- * frame, the vendor reference, leaves about 10 ms of slack at 25 fps. Under a
- * 1440p main with a 720p sub that was not enough on a YMF46D: 80% of main frames
- * rewound, the stream turned to all IDRs at half rate, and the IDRs' own encode
- * time kept it there.
+ * cascade sub, and every IDR -- the scaler laps it: main frames are lost and the
+ * stream turns to IDRs, and MI's RewindCnt on the VENC input port climbs with
+ * it. The count alone does not show a lap: MI also counts retries that lose
+ * nothing. A quarter frame, the vendor reference, leaves about 10 ms of slack at
+ * 25 fps. Under a 1440p main with a 720p sub that was not enough on a YMF46D:
+ * RewindCnt rose by about 80 for every 100 main frames, the stream turned to
+ * all IDRs at about half rate, and the IDRs' own encode time kept it there.
  *
  * RSS_I6C_SCL_RING_DIV picks the depth: 4 = a quarter (the default), 2 = a half,
- * 1 = a whole frame. Each step down costs MMA, width x height x 1.5 / div.
+ * 1 = a whole frame. Each step down costs MMA, width x height x 1.5 / div in
+ * all. A board short of it need not refuse the pool: on a 64 MB SSC377 the
+ * pipeline came up at 2 and the system then hung. Leave a small board at 4.
  */
 static unsigned int i6c_scl_ring_div(void)
 {
