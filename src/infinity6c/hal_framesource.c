@@ -1300,6 +1300,28 @@ int i6c_fs_port(const infinity6c_state_t *st, int chn)
 }
 
 /*
+ * A channel is busy when it already exists. A scaler port that another channel
+ * borrowed (fs_port_of[other] == chn) is that other channel's port, not this
+ * one: RSS_I6C_SUB_SOURCE=port stores the sub in fs[2], and framesource 2 is
+ * still free for a third stream.
+ */
+static bool i6c_fs_chn_busy(const infinity6c_state_t *st, int chn)
+{
+    int i;
+
+    if (chn < 0 || chn >= I6C_MAX_CHN)
+        return true;
+    if (st->fs_port_of[chn] >= 0)
+        return true;
+    if (!st->fs[chn].configured)
+        return false;
+    for (i = 0; i < I6C_MAX_CHN; i++)
+        if (i != chn && st->fs_port_of[i] == chn)
+            return false;
+    return true;
+}
+
+/*
  * i6c_sub_from_port -- RSS_I6C_SUB_SOURCE=port: a second video stream gets a scaler
  * port of its own, bound frame-by-frame, instead of the VENC cascade. `cascade`, or
  * the variable unset, is the cascade; any other value warns and means the cascade.
@@ -1363,7 +1385,7 @@ int hal_fs_create_channel(void *ctx, int chn, const rss_fs_config_t *cfg)
 
     if (!cfg)
         return RSS_ERR_INVAL;
-    if (st->fs[i6c_fs_port(st, chn)].configured)
+    if (i6c_fs_chn_busy(st, chn))
         return RSS_ERR_BUSY;
 
     if ((ret = i6c_pipeline_create(st, cfg)) != RSS_OK)

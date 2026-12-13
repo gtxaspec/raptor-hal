@@ -755,10 +755,15 @@ static void test_the_buffer_divisor_comes_from_its_variable(void)
     unsigned int px = 2560 * 1440;
 
     CHECK(buf_size_with(NULL, NULL) == px / 4, "unset: want %u", px / 4);
+    CHECK(g_log_len == 0, "unset warned:\n%s", g_log);
     CHECK(buf_size_with("RSS_I6C_VENC_BUF_DIV", "1") == px, "1: want %u", px);
+    CHECK(g_log_len == 0, "1 warned:\n%s", g_log);
     CHECK(buf_size_with("RSS_I6C_VENC_BUF_DIV", "2") == px / 2, "2: want %u", px / 2);
+    CHECK(g_log_len == 0, "2 warned:\n%s", g_log);
+    CHECK(buf_size_with("RSS_I6C_VENC_BUF_DIV", "4") == px / 4, "4: want %u", px / 4);
+    CHECK(g_log_len == 0, "4 warned:\n%s", g_log);
     CHECK(buf_size_with("RSS_VENC_BUF_DIV", "1") == px / 4, "old name read");
-    CHECK(g_log_len == 0, "a value it knows warned:\n%s", g_log);
+    CHECK(g_log_len == 0, "old name warned:\n%s", g_log);
     CHECK(buf_size_with("RSS_I6C_VENC_BUF_DIV", "3") == px / 4, "3: want %u", px / 4);
     CHECK(strstr(g_log, "RSS_I6C_VENC_BUF_DIV=3 is not 1, 2 or 4 -- using 4") != NULL,
           "3: no warning:\n%s", g_log);

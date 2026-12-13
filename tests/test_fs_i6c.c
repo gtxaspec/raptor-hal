@@ -411,13 +411,40 @@ static bool sub_from_port_with(const char *name, const char *val)
     return r;
 }
 
+/*
+ * Port mode stores the sub in fs[2] and records that with fs_port_of[1]. That
+ * must not make framesource channel 2 look already created.
+ */
+static void test_a_borrowed_port_is_not_this_channel(void)
+{
+    static infinity6c_state_t st;
+    int i;
+
+    memset(&st, 0, sizeof(st));
+    for (i = 0; i < I6C_MAX_CHN; i++)
+        st.fs_port_of[i] = -1;
+    st.fs[2].configured = true;
+    st.fs_port_of[1] = 2;
+
+    CHECK(!i6c_fs_chn_busy(&st, 2), "port 2 belongs to channel 1");
+    CHECK(i6c_fs_chn_busy(&st, 1), "channel 1 already has its port");
+
+    st.fs_port_of[1] = -1;
+    st.fs[1].configured = true;
+    CHECK(i6c_fs_chn_busy(&st, 1), "a shadow channel is busy");
+    CHECK(!i6c_fs_chn_busy(&st, 3), "an unused channel is free");
+}
+
 static void test_the_sub_source_comes_from_its_variable(void)
 {
     CHECK(!sub_from_port_with(NULL, NULL), "unset: want the cascade");
+    CHECK(g_log_len == 0, "unset warned:\n%s", g_log);
     CHECK(sub_from_port_with("RSS_I6C_SUB_SOURCE", "port"), "port: want a port");
+    CHECK(g_log_len == 0, "port warned:\n%s", g_log);
     CHECK(!sub_from_port_with("RSS_I6C_SUB_SOURCE", "cascade"), "cascade: want the cascade");
+    CHECK(g_log_len == 0, "cascade warned:\n%s", g_log);
     CHECK(!sub_from_port_with("RSS_SUB_SOURCE", "port"), "old name read");
-    CHECK(g_log_len == 0, "a value it knows warned:\n%s", g_log);
+    CHECK(g_log_len == 0, "old name warned:\n%s", g_log);
     CHECK(!sub_from_port_with("RSS_I6C_SUB_SOURCE", "prot"), "prot: want the cascade");
     CHECK(strstr(g_log, "RSS_I6C_SUB_SOURCE=prot is not cascade or port -- using cascade") != NULL,
           "prot: no warning:\n%s", g_log);
@@ -439,6 +466,7 @@ int main(void)
     test_ring_refuses_other_values();
     test_ring_pool_failure_is_reported();
     test_starting_a_cascade_sub_leaves_its_snapshot_port_at_rest();
+    test_a_borrowed_port_is_not_this_channel();
     test_the_sub_source_comes_from_its_variable();
     if (failures) {
         printf("test_fs_i6c: %d failure(s)\n", failures);
