@@ -21,7 +21,8 @@
 #ifndef HAL_IVS_YOLO_H
 #define HAL_IVS_YOLO_H
 
-#include "hal_internal.h"
+#include "raptor_hal.h"
+#include "hal_log.h"
 
 #include <stddef.h>
 
