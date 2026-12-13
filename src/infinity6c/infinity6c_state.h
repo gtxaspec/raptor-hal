@@ -493,6 +493,13 @@ typedef struct {
     int fs_port_of[I6C_MAX_CHN];
 
     /*
+     * The channel is a VENC cascade and has no scaler port of its own. Kept
+     * off fs[].shadow: that slot may be another channel's live port
+     * (RSS_I6C_SUB_SOURCE=port stores the sub in fs[2]) or a snapshot.
+     */
+    bool fs_cascade[I6C_MAX_CHN];
+
+    /*
      * ISP tuning. iq_file is the per-sensor IQ bin found on disk when the
      * pipeline came up, empty if none. A load issued during bring-up does not
      * survive, and arming CUS3A resets the AE envelope over one that has, so the

@@ -947,6 +947,7 @@ void i6c_pipeline_destroy(infinity6c_state_t *st)
         st->fs[i].configured = false;
         st->fs[i].shadow = false;
         st->fs_port_of[i] = -1;
+        st->fs_cascade[i] = false;
     }
     st->scl_video_port = -1;
     st->iq_file[0] = '\0';
@@ -1291,34 +1292,59 @@ void i6c_fs_release_port(infinity6c_state_t *st, int port)
         st->fs[port].configured = false;
 }
 
-/* The SCL port behind framesource channel `chn` (see fs_port_of). */
-int i6c_fs_port(const infinity6c_state_t *st, int chn)
-{
-    if (chn < 0 || chn >= I6C_MAX_CHN || st->fs_port_of[chn] < 0)
-        return chn;
-    return st->fs_port_of[chn];
-}
-
-/*
- * A channel is busy when it already exists. A scaler port that another channel
- * borrowed (fs_port_of[other] == chn) is that other channel's port, not this
- * one: RSS_I6C_SUB_SOURCE=port stores the sub in fs[2], and framesource 2 is
- * still free for a third stream.
- */
-static bool i6c_fs_chn_busy(const infinity6c_state_t *st, int chn)
+/* Another channel's fs_port_of names this index, so the slot is its port. */
+static bool i6c_fs_index_borrowed(const infinity6c_state_t *st, int chn)
 {
     int i;
 
+    for (i = 0; i < I6C_MAX_CHN; i++)
+        if (i != chn && st->fs_port_of[i] == chn)
+            return true;
+    return false;
+}
+
+/*
+ * The SCL port behind framesource channel `chn`, or -1 when the channel is a
+ * cascade and that index is another channel's live port.
+ */
+int i6c_fs_port(const infinity6c_state_t *st, int chn)
+{
+    if (chn < 0 || chn >= I6C_MAX_CHN)
+        return chn;
+    if (st->fs_port_of[chn] >= 0)
+        return st->fs_port_of[chn];
+    if (st->fs_cascade[chn] && i6c_fs_index_borrowed(st, chn))
+        return -1;
+    return chn;
+}
+
+/*
+ * A channel is busy when it already exists. A scaler port another channel
+ * borrowed, and a slot that is only a snapshot, are not this channel.
+ */
+static bool i6c_fs_chn_busy(const infinity6c_state_t *st, int chn)
+{
     if (chn < 0 || chn >= I6C_MAX_CHN)
         return true;
-    if (st->fs_port_of[chn] >= 0)
+    if (st->fs_cascade[chn] || st->fs_port_of[chn] >= 0)
         return true;
     if (!st->fs[chn].configured)
         return false;
-    for (i = 0; i < I6C_MAX_CHN; i++)
-        if (i != chn && st->fs_port_of[i] == chn)
-            return false;
+    if (st->fs[chn].snapshot && !st->fs[chn].shadow)
+        return false;
+    if (i6c_fs_index_borrowed(st, chn))
+        return false;
     return true;
+}
+
+/* A cascade sub. Leave a borrowed live port, or a snapshot, alone. */
+static void i6c_fs_mark_cascade(infinity6c_state_t *st, int chn)
+{
+    st->fs_cascade[chn] = true;
+    if (i6c_fs_index_borrowed(st, chn))
+        return;
+    st->fs[chn].configured = true;
+    st->fs[chn].shadow = true;
 }
 
 /*
@@ -1353,30 +1379,6 @@ static bool i6c_sub_from_port(void)
     return false;
 }
 
-/*
- * i6c_fs_sub_port -- the port for a frame-mode sub `width` wide, or -1.
- *
- * A narrow port first (2, then 3), so the wide port 1 stays free for a
- * full-resolution snapshot of the main (i6c_fs_spare_port); a wide one only if
- * the sub is wider than the narrow scalers go.
- */
-static int i6c_fs_sub_port(const infinity6c_state_t *st, unsigned int width)
-{
-    static const int order[] = {2, 3, 1};
-    size_t i;
-
-    for (i = 0; i < sizeof(order) / sizeof(order[0]); i++) {
-        int p = order[i];
-
-        if (p >= I6C_MAX_CHN || st->fs[p].configured || st->fs[p].snapshot)
-            continue;
-        if (!i6c_fs_port_takes_width(p, width))
-            continue;
-        return p;
-    }
-    return -1;
-}
-
 int hal_fs_create_channel(void *ctx, int chn, const rss_fs_config_t *cfg)
 {
     int ret;
@@ -1391,14 +1393,28 @@ int hal_fs_create_channel(void *ctx, int chn, const rss_fs_config_t *cfg)
     if ((ret = i6c_pipeline_create(st, cfg)) != RSS_OK)
         return ret;
 
-    /* RSS_I6C_SUB_SOURCE=port: the second video stream on a frame-mode port of its own. */
+    /*
+     * RSS_I6C_SUB_SOURCE=port: the second video stream on a frame-mode port of
+     * its own. A narrow port first (2, then 3); port 1 only if the sub is wider
+     * than the narrow scalers. A refused apply tries the next port before the
+     * cascade fallback.
+     */
     if (st->scl_video_port >= 0 && i6c_sub_from_port()) {
+        static const int order[] = {2, 3, 1};
         unsigned int w = cfg->scaler.enable && cfg->scaler.out_width > 0
                              ? (unsigned int)cfg->scaler.out_width
                              : cfg->width;
-        int port = i6c_fs_sub_port(st, w);
+        size_t i;
 
-        if (port >= 0 && i6c_fs_apply(st, port, cfg) == RSS_OK) {
+        for (i = 0; i < sizeof(order) / sizeof(order[0]); i++) {
+            int port = order[i];
+
+            if (port >= I6C_MAX_CHN || st->fs[port].configured || st->fs[port].snapshot)
+                continue;
+            if (!i6c_fs_port_takes_width(port, w))
+                continue;
+            if (i6c_fs_apply(st, port, cfg) != RSS_OK)
+                continue;
             st->fs_port_of[chn] = port;
             HAL_LOG_INFO("infinity6c: fs chn %d on SCL port %d, frame mode "
                          "(RSS_I6C_SUB_SOURCE=port), %ux%u",
@@ -1417,8 +1433,7 @@ int hal_fs_create_channel(void *ctx, int chn, const rss_fs_config_t *cfg)
      * down. The encoder makes the cascade at bind time; see i6c_bind_scl_to_venc.
      */
     if (st->scl_video_port >= 0) {
-        st->fs[chn].configured = true;
-        st->fs[chn].shadow = true;
+        i6c_fs_mark_cascade(st, chn);
         HAL_LOG_INFO("infinity6c: fs chn %d is a VENC cascade sub of fs chn %d, no SCL port", chn,
                      st->scl_video_port);
         return RSS_OK;
@@ -1444,11 +1459,18 @@ int hal_fs_set_channel_attr(void *ctx, int chn, const rss_fs_config_t *cfg)
 
     if (!cfg)
         return RSS_ERR_INVAL;
+    if (port < 0)
+        return RSS_OK;
     if (!st->fs[port].configured)
         return RSS_ERR_INVAL;
 
-    /* A cascade sub carries no SCL port; its size is the encoder channel's. */
-    if (st->fs[port].shadow)
+    /*
+     * A cascade sub carries no SCL port; its size is the encoder channel's.
+     * A snapshot port that shares the index is not this channel's geometry
+     * either, including after destroy has cleared the shadow and left the
+     * snapshot.
+     */
+    if (st->fs[port].shadow || st->fs[port].snapshot)
         return RSS_OK;
 
     return i6c_fs_apply(st, port, cfg);
@@ -1461,6 +1483,8 @@ int hal_fs_enable_channel(void *ctx, int chn)
     I6C_ENTER(ctx, chn, st);
     port = i6c_fs_port(st, chn);
 
+    if (port < 0)
+        return RSS_OK;
     if (!st->fs[port].configured)
         return RSS_ERR_INVAL;
 
@@ -1482,6 +1506,8 @@ int hal_fs_disable_channel(void *ctx, int chn)
 
     I6C_ENTER(ctx, chn, st);
     chn = i6c_fs_port(st, chn); /* the port from here on */
+    if (chn < 0)
+        return RSS_OK;
 
     /*
      * The port at this index is a snapshot channel's, not this framesource
@@ -1512,6 +1538,11 @@ int hal_fs_destroy_channel(void *ctx, int chn)
     I6C_ENTER(ctx, chn, st);
     port = i6c_fs_port(st, chn);
 
+    if (port < 0) {
+        st->fs_cascade[chn] = false;
+        i6c_pipeline_destroy(st);
+        return RSS_OK;
+    }
     if (!st->fs[port].configured)
         return RSS_OK;
 
@@ -1522,6 +1553,7 @@ int hal_fs_destroy_channel(void *ctx, int chn)
         st->fs[port].configured = false;
     st->fs[port].shadow = false;
     st->fs_port_of[chn] = -1;
+    st->fs_cascade[chn] = false;
     if (st->scl_video_port == chn)
         st->scl_video_port = -1;
 

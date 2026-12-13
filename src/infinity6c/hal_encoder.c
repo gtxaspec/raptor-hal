@@ -555,10 +555,12 @@ int i6c_bind_scl_to_venc(infinity6c_state_t *st, int port, int chn, unsigned int
     mi3_bind_type_t link;
     int ret;
 
-    if (port < 0 || port >= I6C_MAX_CHN)
+    if (port < -1 || port >= I6C_MAX_CHN)
         return RSS_ERR_INVAL;
     if (enc->bound)
         return RSS_OK;
+    if (port < 0 && (enc->device == MI3_VENC_DEV_JPEG || enc->uses_ring))
+        return RSS_ERR_INVAL;
 
     /*
      * The pair is a drop ratio to MI, so a destination cannot be asked for more
@@ -583,8 +585,8 @@ int i6c_bind_scl_to_venc(infinity6c_state_t *st, int port, int chn, unsigned int
      * takes the SCL path too.
      */
     if (enc->device != MI3_VENC_DEV_JPEG && !enc->uses_ring &&
-        !(st->fs[port].configured && !st->fs[port].shadow && !st->fs[port].snapshot &&
-          port != st->scl_video_port)) {
+        (port < 0 || !(st->fs[port].configured && !st->fs[port].shadow && !st->fs[port].snapshot &&
+                       port != st->scl_video_port))) {
         int main_chn = st->enc_ring_chn[i6c_enc_pool_slot(enc->device)];
 
         if (main_chn < 0) {

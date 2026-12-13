@@ -433,6 +433,93 @@ static void test_a_borrowed_port_is_not_this_channel(void)
     st.fs[1].configured = true;
     CHECK(i6c_fs_chn_busy(&st, 1), "a shadow channel is busy");
     CHECK(!i6c_fs_chn_busy(&st, 3), "an unused channel is free");
+
+    memset(&st, 0, sizeof(st));
+    for (i = 0; i < I6C_MAX_CHN; i++)
+        st.fs_port_of[i] = -1;
+    st.fs[2].configured = true;
+    st.fs[2].snapshot = true;
+    CHECK(!i6c_fs_chn_busy(&st, 2), "a snapshot-only slot is not the channel");
+}
+
+static int g_fail_port = -1;
+
+static int fake_set_port_param(uint32_t dev, uint32_t chn, uint32_t port, mi3_scl_port_param_t *param)
+{
+    (void)dev;
+    (void)chn;
+    (void)param;
+    if (g_fail_port >= 0 && (int)port == g_fail_port)
+        return -1;
+    return 0;
+}
+
+static void fs_ready(infinity6c_state_t *st, rss_hal_ctx_t *hal)
+{
+    int i;
+
+    memset(st, 0, sizeof(*st));
+    memset(hal, 0, sizeof(*hal));
+    hal->platform = st;
+    for (i = 0; i < I6C_MAX_CHN; i++)
+        st->fs_port_of[i] = -1;
+    st->pipeline_up = true;
+    st->pipeline_refs = 4;
+    st->scl_video_port = 0;
+    st->fs[0].configured = true;
+    st->scl.set_port_param = fake_set_port_param;
+    st->scl.enable_port = fake_scl_enable_port;
+    st->scl.disable_port = fake_scl_enable_port;
+    st->sys.set_output_depth = fake_set_output_depth;
+}
+
+/*
+ * Port mode holds the sub on scaler port 2, and the two JPEG ports are taken.
+ * Framesource 2 must still be created, and must not mark that live port as a
+ * shadow. A snapshot-only index is the same: the channel is created beside it.
+ */
+static void test_a_third_stream_does_not_take_the_subs_port(void)
+{
+    static infinity6c_state_t st;
+    rss_hal_ctx_t hal;
+    rss_fs_config_t cfg;
+    int refs;
+
+    fs_ready(&st, &hal);
+    st.fs[2].configured = true;
+    st.fs[2].enabled = true;
+    st.fs_port_of[1] = 2;
+    st.fs[1].configured = true;
+    st.fs[1].snapshot = true;
+    st.fs[3].configured = true;
+    st.fs[3].snapshot = true;
+    setenv("RSS_I6C_SUB_SOURCE", "port", 1);
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.width = 640;
+    cfg.height = 360;
+
+    refs = (int)st.pipeline_refs;
+    CHECK(hal_fs_create_channel(&hal, 2, &cfg) == RSS_OK, "channel 2 is created");
+    CHECK(st.fs_cascade[2], "and it is a cascade");
+    CHECK(!st.fs[2].shadow, "without shadowing the sub's port");
+    CHECK(st.fs[2].configured && st.fs[2].enabled, "which stays up");
+    CHECK(st.fs_port_of[1] == 2, "on channel 1");
+    CHECK((int)st.pipeline_refs == refs + 1, "one pipeline ref");
+    CHECK(hal_fs_create_channel(&hal, 2, &cfg) == RSS_ERR_BUSY, "a second create is busy");
+    CHECK((int)st.pipeline_refs == refs + 1, "and does not take another ref");
+    CHECK(hal_fs_enable_channel(&hal, 1) == RSS_OK, "the sub still enables");
+    CHECK(hal_fs_destroy_channel(&hal, 2) == RSS_OK, "destroying channel 2");
+    CHECK(st.fs[2].configured && !st.fs[2].shadow && st.fs_port_of[1] == 2,
+          "leaves the sub's port");
+
+    unsetenv("RSS_I6C_SUB_SOURCE");
+    fs_ready(&st, &hal);
+    st.fs[2].configured = true;
+    st.fs[2].snapshot = true;
+    CHECK(hal_fs_create_channel(&hal, 2, &cfg) == RSS_OK, "beside a snapshot");
+    CHECK(st.fs[2].shadow && st.fs[2].snapshot, "shadow sits with the snapshot");
+    CHECK(hal_fs_set_channel_attr(&hal, 2, &cfg) == RSS_OK, "set-attr on that index");
+    CHECK(st.fs[2].width == 0, "does not resize the snapshot");
 }
 
 static void test_the_sub_source_comes_from_its_variable(void)
@@ -467,6 +554,7 @@ int main(void)
     test_ring_pool_failure_is_reported();
     test_starting_a_cascade_sub_leaves_its_snapshot_port_at_rest();
     test_a_borrowed_port_is_not_this_channel();
+    test_a_third_stream_does_not_take_the_subs_port();
     test_the_sub_source_comes_from_its_variable();
     if (failures) {
         printf("test_fs_i6c: %d failure(s)\n", failures);
