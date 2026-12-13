@@ -2521,7 +2521,7 @@ static int i6c_isp_apply_chn_param(infinity6c_state_t *st)
 
 /*
  * Apply the orientation the state asks for, wherever this board takes it. At the
- * sensor, a request made before bring-up is held (i6c_snr_bringup writes it), and
+ * sensor, a request made before bring-up is held (i6c_snr_select writes it), and
  * one made after goes to MI_SNR_SetOrien, which lands on the AE's next frame.
  */
 static int i6c_orient_apply(infinity6c_state_t *st)
