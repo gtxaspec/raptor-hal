@@ -1313,6 +1313,11 @@ int i6c_fs_port(const infinity6c_state_t *st, int chn)
  * and doubled the encoder's peak bus demand (a JL12D2, 2026-11-24). The other
  * way: the main as a ring on port 0 and the sub on port 2 to the same H.26x
  * device, frame mode.
+ *
+ * In this mode the main channel's RewindCnt in /proc/mi_modules/mi_venc
+ * climbs by about three a frame. That is normal: the encoder takes one main
+ * frame at a time, and MI offers it the next one while the current one is
+ * still encoding, then offers it again later. No frame is lost.
  */
 static bool i6c_sub_from_port(void)
 {
