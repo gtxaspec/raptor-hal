@@ -571,15 +571,28 @@ static void orient_arm(rss_hal_ctx_t *ctx, infinity6c_state_t *st)
     g_chn_gets = g_chn_sets = 0;
 }
 
-/* Unset, or any other value: hflip and vflip go to the ISP channel, the sensor is not touched. */
+/*
+ * Unset, `isp`, or any other value: hflip and vflip go to the ISP channel, the sensor is not
+ * touched. A value other than `isp` and `sensor` is named in a warning; unset and `isp` say
+ * nothing.
+ */
 static void orient_cases_isp(void)
 {
     rss_hal_ctx_t ctx;
     infinity6c_state_t st;
     int h = -1, v = -1;
+    const char *val = getenv("RSS_I6C_ORIENT_AT");
+    bool warn = val && strcmp(val, "isp") != 0;
+    char want[96];
 
     orient_arm(&ctx, &st);
+    log_reset();
     CHECK(!i6c_orient_at_sensor(), "the ISP path is the default");
+    snprintf(want, sizeof(want), "RSS_I6C_ORIENT_AT=%s is not isp or sensor -- using isp",
+             val ? val : "");
+    CHECK((strstr(g_log, want) != NULL) == warn, "warning %s, want %s:\n%s",
+          strstr(g_log, want) ? "logged" : "absent", warn ? "logged" : "absent", g_log);
+    CHECK(strstr(g_log, "orientation at the sensor") == NULL, "sensor said:\n%s", g_log);
     CHECK(hal_isp_set_hflip(&ctx, 1) == RSS_OK, "set_hflip failed");
     CHECK(hal_isp_set_vflip(&ctx, 1) == RSS_OK, "set_vflip failed");
     CHECK(g_chn_sets == 2 && g_chn.mirror == 1 && g_chn.flip == 1,
@@ -638,6 +651,8 @@ static void test_orientation_goes_to_the_isp_by_default(void)
     in_child(orient_cases_isp, NULL);
     in_child(orient_cases_isp, "isp");
     in_child(orient_cases_isp, "Sensor");
+    in_child(orient_cases_isp, "sensor ");
+    in_child(orient_cases_isp, "");
 }
 
 static void test_orientation_at_the_sensor(void)

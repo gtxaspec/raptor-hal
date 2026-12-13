@@ -2397,7 +2397,8 @@ int hal_isp_get_running_mode(void *ctx, rss_isp_mode_t *mode)
  * vendor driver answers from its static mode table rather than the live value.
  * i6c_snr_bringup leaves the sensor unflipped for that reason.
  *
- * A board can ask for the sensor instead with RSS_I6C_ORIENT_AT=sensor. The Tapo C120
+ * A board can ask for the sensor instead with RSS_I6C_ORIENT_AT=sensor (`isp`, or the
+ * variable unset, is the ISP channel; any other value warns and means the ISP). The Tapo C120
  * does: its module is mounted upside down, and a vertical flip in the ISP channel
  * oopses the vendor MI module on that 64 MB board, while the sensor's own mirror
  * and flip cost no memory and are what its OEM firmware uses. The ISP channel's
@@ -2452,9 +2453,14 @@ bool i6c_orient_at_sensor(void)
     if (at_sensor < 0) {
         const char *s = getenv("RSS_I6C_ORIENT_AT");
 
-        at_sensor = (s && strcmp(s, "sensor") == 0) ? 1 : 0;
-        if (at_sensor)
+        if (s && strcmp(s, "sensor") == 0) {
+            at_sensor = 1;
             HAL_LOG_INFO("isp: orientation at the sensor (RSS_I6C_ORIENT_AT=sensor)");
+        } else {
+            at_sensor = 0;
+            if (s && strcmp(s, "isp") != 0)
+                HAL_LOG_WARN("isp: RSS_I6C_ORIENT_AT=%s is not isp or sensor -- using isp", s);
+        }
     }
     return at_sensor == 1;
 }
