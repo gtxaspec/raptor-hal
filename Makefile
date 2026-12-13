@@ -210,6 +210,24 @@ AUDIO_SRCS := src/infinity6c/hal_audio.c
 CXX_SRCS   :=
 endif
 
+# IPUD=1 (SigmaStar only): hal_jzdl_* on the IPU. The engine is
+# src/infinity6c/hal_ipu_engine.c; src/infinity6c/ipu/ holds its MI_IPU runtime
+# and SCL frame source. Placed after the SigmaStar source lists, which replace
+# VIDEO_SRCS.
+IPUD ?=
+ifeq ($(IPUD),1)
+ifneq ($(SIGMASTAR),1)
+$(error IPUD=1 is for SigmaStar (Infinity6C), not PLATFORM=$(PLATFORM))
+endif
+ifneq ($(JZDL_INCLUDE),)
+$(error IPUD=1 and JZDL_INCLUDE are mutually exclusive)
+endif
+IPUD_SRCS := src/infinity6c/hal_ipu_engine.c src/infinity6c/ipu/ipu_rt.c src/infinity6c/ipu/scl_src.c
+VIDEO_SRCS += $(IPUD_SRCS) src/hal_ivs_yolo.c
+IPUD_FLAGS := -D_POSIX_C_SOURCE=200809L
+$(IPUD_SRCS:.c=.o): CFLAGS += $(IPUD_FLAGS)
+endif
+
 CORE_OBJS  := $(CORE_SRCS:.c=.o)
 VIDEO_OBJS := $(VIDEO_SRCS:.c=.o) $(CXX_SRCS:.cpp=.o)
 AUDIO_OBJS := $(AUDIO_SRCS:.c=.o)

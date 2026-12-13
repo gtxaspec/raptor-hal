@@ -1059,6 +1059,9 @@ static bool i6c_fs_port_takes_width(int port, unsigned int width)
     return port < I6C_SCL_NARROW_PORT_FIRST || width <= I6C_SCL_NARROW_PORT_MAX_WIDTH;
 }
 
+/* The SCL port the detection engine reads (hal_ipu_engine.c), -1 without one. */
+int i6c_engine_port = -1;
+
 /*
  * i6c_fs_spare_port -- the lowest SCL output port free for a `width`-wide
  * snapshot, or -1.
@@ -1084,6 +1087,8 @@ int i6c_fs_spare_port(const infinity6c_state_t *st, unsigned int width)
         if (st->fs[i].configured && !st->fs[i].shadow)
             continue;
         if (st->fs[i].snapshot)
+            continue;
+        if (i == i6c_engine_port)
             continue;
         if (!i6c_fs_port_takes_width(i, width))
             continue;

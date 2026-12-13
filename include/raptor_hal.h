@@ -1450,7 +1450,14 @@ void rss_hal_set_log_func(rss_hal_log_func_t func);
  * ================================================================ */
 
 void *hal_jzdl_create(const rss_ivs_jzdl_param_t *param);
+/* nv12_data: a packed NV12 frame at the model's input size, or NULL for the
+ * engine's own frame (SigmaStar's IPU engine only, see hal_jzdl_detect_next). */
 int hal_jzdl_detect(void *handle, const uint8_t *nv12_data, rss_ivs_detect_result_t *result);
+/* SigmaStar's IPU engine: the next frame of its own SCL port, at most one
+ * inference per interval_ms (0 = every frame), waiting timeout_ms for a frame.
+ * RSS_OK after an inference, 1 with none (not due, or no frame), RSS_ERR. */
+int hal_jzdl_detect_next(void *handle, int interval_ms, int timeout_ms,
+                         rss_ivs_detect_result_t *result);
 void hal_jzdl_destroy(void *handle);
 
 #ifdef __cplusplus
