@@ -95,8 +95,10 @@ static void i6c_enc_fill_attrib(mi3_venc_attr_t *attrib, const rss_video_config_
                                 mi3_venc_type_t codec)
 {
     int keep = codec == MI3_VENC_MODTYPE_JPEGE || cfg->rc_mode == RSS_RC_FIXQP;
+    /* A named buf_size is stored as given, so the divisor warning would name a
+     * default that channel does not use. */
     unsigned int size = i6c_venc_buf_size(cfg->width, cfg->height, cfg->buf_size, keep,
-                                          i6c_enc_buf_div(!keep));
+                                          i6c_enc_buf_div(!keep && !cfg->buf_size));
 
     memset(attrib, 0, sizeof(*attrib));
     attrib->type = codec;

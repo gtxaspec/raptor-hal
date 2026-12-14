@@ -519,6 +519,23 @@ static void test_a_third_stream_does_not_take_the_subs_port(void)
     CHECK(hal_fs_set_channel_attr(&hal, 2, &cfg) == RSS_OK, "set-attr after destroy");
     CHECK(st.fs[2].width == 0, "does not resize the borrowed port");
 
+    fs_ready(&st, &hal);
+    st.fs[2].configured = true;
+    st.fs[2].enabled = true;
+    st.fs_port_of[1] = 2;
+    st.fs[1].configured = true;
+    st.fs[1].snapshot = true;
+    st.fs[3].configured = true;
+    st.fs[3].snapshot = true;
+    setenv("RSS_I6C_SUB_SOURCE", "port", 1);
+    CHECK(hal_fs_create_channel(&hal, 2, &cfg) == RSS_OK, "cascade again");
+    CHECK(hal_fs_destroy_channel(&hal, 1) == RSS_OK, "the owner goes first");
+    CHECK(!st.fs[2].configured && st.fs_cascade[2], "the cascade flag outlives the port");
+    refs = (int)st.pipeline_refs;
+    CHECK(hal_fs_destroy_channel(&hal, 2) == RSS_OK, "then the cascade");
+    CHECK(!st.fs_cascade[2], "which clears its flag");
+    CHECK((int)st.pipeline_refs == refs - 1, "and drops the ref it took");
+
     unsetenv("RSS_I6C_SUB_SOURCE");
     fs_ready(&st, &hal);
     st.fs[2].configured = true;

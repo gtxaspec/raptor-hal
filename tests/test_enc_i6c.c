@@ -402,6 +402,8 @@ static void test_a_portless_channel_cascades(void)
     CHECK(st.enc[2].cascade && st.enc[2].cascade_src == 0, "cascades off the main");
     CHECK(at("bind(venc0:0.0->venc0:2,ring,25fps)") >= 0, "VENC to VENC, got:\n%s", g_trace);
     CHECK(strstr(g_trace, "bind(scl") == NULL, "no SCL bind, got:\n%s", g_trace);
+    CHECK(hal_enc_create_group(&ctx, 4) == RSS_ERR_INVAL, "encoder group 4 is refused");
+    CHECK(hal_enc_create_group(&ctx, 3) == RSS_OK, "encoder group 3 is the last");
 }
 
 static void test_the_sub_cascades_off_the_main(void)
@@ -799,6 +801,22 @@ static void test_the_buffer_divisor_comes_from_its_variable(void)
         unsetenv("RSS_I6C_VENC_BUF_DIV");
         CHECK(g_log_len == 0, "JPEG warned about a divisor it does not use:\n%s", g_log);
         CHECK(attrib.attr_jpeg.buf_size == 640u * 360u, "JPEG keeps a byte per pixel");
+    }
+    {
+        rss_video_config_t cfg;
+        mi3_venc_attr_t attrib;
+
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.width = 640;
+        cfg.height = 360;
+        cfg.buf_size = 777;
+        cfg.rc_mode = RSS_RC_VBR;
+        setenv("RSS_I6C_VENC_BUF_DIV", "3", 1);
+        log_reset();
+        i6c_enc_fill_attrib(&attrib, &cfg, MI3_VENC_MODTYPE_H265E);
+        unsetenv("RSS_I6C_VENC_BUF_DIV");
+        CHECK(g_log_len == 0, "a named buf_size warned:\n%s", g_log);
+        CHECK(attrib.attr_h264e.buf_size == 777, "the named size is what is stored");
     }
 }
 

@@ -1548,8 +1548,13 @@ int hal_fs_destroy_channel(void *ctx, int chn)
         i6c_pipeline_destroy(st);
         return RSS_OK;
     }
-    if (!st->fs[port].configured)
+    if (!st->fs[port].configured) {
+        if (!st->fs_cascade[chn])
+            return RSS_OK;
+        st->fs_cascade[chn] = false;
+        i6c_pipeline_destroy(st);
         return RSS_OK;
+    }
 
     hal_fs_disable_channel(ctx, chn);
     /* A snapshot channel's port survives its host index being destroyed; it is
