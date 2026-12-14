@@ -266,6 +266,12 @@ static const i6c_sym_desc venc_syms[] = {
     REQ(i6c_venc_api, request_idr, "MI_VENC_RequestIdr"),
     REQ(i6c_venc_api, get_jpeg_param, "MI_VENC_GetJpegParam"),
     REQ(i6c_venc_api, set_jpeg_param, "MI_VENC_SetJpegParam"),
+    OPT(i6c_venc_api, set_rc_param, "MI_VENC_SetRcParam"),
+    OPT(i6c_venc_api, get_rc_param, "MI_VENC_GetRcParam"),
+    OPT(i6c_venc_api, set_superfrm, "MI_VENC_SetSuperFrameCfg"),
+    OPT(i6c_venc_api, get_superfrm, "MI_VENC_GetSuperFrameCfg"),
+    OPT(i6c_venc_api, set_rc_prio, "MI_VENC_SetRcPriority"),
+    OPT(i6c_venc_api, get_rc_prio, "MI_VENC_GetRcPriority"),
 };
 
 static const i6c_lib_desc rgn_libs[] = {
