@@ -53,6 +53,10 @@ test_isp_imp_%: test_isp_imp.c imp_stubs.c ../src/hal_isp.c ../src/hal_caps.c ..
 		-o $@ test_isp_imp.c imp_stubs.c ../src/hal_caps.c ../src/hal_mode.c ../src/hal_gain.c \
 		../src/hal_direct.c $(LDFLAGS)
 
+# The Uranus backend's nmem= reader (C++, no SDK)
+test_nna_nmem: test_nna_nmem.cpp ../src/hal_ivs_nmem.h
+	$(CXX) -std=c++11 -Wall -Wextra -Werror -g -fsanitize=$(SAN) -I../src $< -o $@
+
 # The SigmaStar Infinity6C backend, on the host: the real src/infinity6c/*.c with
 # MI stubbed through the backend's function pointers.
 SIGMASTAR_HEADERS ?= ../sigmastar-mi-headers
@@ -65,10 +69,11 @@ $(I6C_TESTS): %: %.c $(wildcard ../src/infinity6c/*.c ../src/infinity6c/*.h ../i
 	$(CC) $(I6C_TEST_CFLAGS) -o $@ $< \
 		$(if $(filter test_%,$@),../src/infinity6c/i6c_mi.c -ldl) $(LDFLAGS)
 
-test: tests $(RC_BINS) test_nna_pin $(ISP_BINS) $(I6C_TESTS)
+test: tests $(RC_BINS) test_nna_pin test_nna_nmem $(ISP_BINS) $(I6C_TESTS)
 	./tests
 	for t in $(RC_BINS); do ./$$t || exit 1; done
 	./test_nna_pin
+	./test_nna_nmem
 	for t in $(ISP_BINS); do ./$$t || exit 1; done
 	for t in $(I6C_TESTS); do ./$$t || exit 1; done
 
@@ -77,6 +82,6 @@ test-i6c: $(I6C_TESTS)
 	for t in $(I6C_TESTS); do ./$$t || exit 1; done
 
 clean:
-	rm -f tests tests_rc_* test_nna_pin test_isp_imp_* $(I6C_TESTS)
+	rm -f tests tests_rc_* test_nna_pin test_nna_nmem test_isp_imp_* $(I6C_TESTS)
 
 .PHONY: test test-i6c clean
