@@ -34,10 +34,17 @@ typedef struct hal_nn_backend {
     /* out[i] -> output i, owned by ctx until the next run or free */
     int (*run)(void *ctx, const void *const *in, const void **out);
     void (*free)(void *ctx);
+    /* optional: anchors the model names for this stride, RSS_OK if it does */
+    int (*anchors)(void *ctx, int stride, float wh[6]);
+    /* optional: re-apply what the backend needs around a (restarted) ISP */
+    void (*isp_check)(void *ctx);
 } hal_nn_backend_t;
 
 #ifdef HAL_NN_OJZDL
 extern const hal_nn_backend_t hal_nn_ojzdl;
+#endif
+#ifdef HAL_NN_ONNA
+extern const hal_nn_backend_t hal_nn_onna;
 #endif
 
 /* name + shape helper for backends */
