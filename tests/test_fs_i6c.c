@@ -445,7 +445,7 @@ static void test_a_borrowed_port_is_not_this_channel(void)
 static int g_fail_port = -1;
 
 static int fake_set_port_param(uint32_t dev, uint32_t chn, uint32_t port,
-                              mi3_scl_port_param_t *param)
+                               mi3_scl_port_param_t *param)
 {
     (void)dev;
     (void)chn;
