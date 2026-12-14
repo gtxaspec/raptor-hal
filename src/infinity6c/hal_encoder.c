@@ -69,12 +69,14 @@ static int i6c_enc_codec(rss_codec_t codec, mi3_venc_type_t *out)
     }
 }
 
-/* RSS_I6C_VENC_BUF_DIV: 1, 2 or 4; any other value warns and means 4 (i6c_venc_buf.h). */
-static unsigned int i6c_enc_buf_div(void)
+/* RSS_I6C_VENC_BUF_DIV: 1, 2 or 4; any other value means 4 (i6c_venc_buf.h).
+ * The warning is only when the divisor is applied. JPEG and fixed-QP keep a
+ * byte per pixel and do not use it. */
+static unsigned int i6c_enc_buf_div(int applied)
 {
     const char *env = getenv("RSS_I6C_VENC_BUF_DIV");
 
-    if (env && !i6c_venc_buf_div_valid(env))
+    if (applied && env && !i6c_venc_buf_div_valid(env))
         HAL_LOG_WARN("infinity6c: RSS_I6C_VENC_BUF_DIV=%s is not 1, 2 or 4 -- using 4", env);
     return i6c_venc_buf_div(env);
 }
@@ -92,9 +94,9 @@ static unsigned int i6c_enc_buf_div(void)
 static void i6c_enc_fill_attrib(mi3_venc_attr_t *attrib, const rss_video_config_t *cfg,
                                 mi3_venc_type_t codec)
 {
-    unsigned int size = i6c_venc_buf_size(
-        cfg->width, cfg->height, cfg->buf_size,
-        codec == MI3_VENC_MODTYPE_JPEGE || cfg->rc_mode == RSS_RC_FIXQP, i6c_enc_buf_div());
+    int keep = codec == MI3_VENC_MODTYPE_JPEGE || cfg->rc_mode == RSS_RC_FIXQP;
+    unsigned int size = i6c_venc_buf_size(cfg->width, cfg->height, cfg->buf_size, keep,
+                                          i6c_enc_buf_div(!keep));
 
     memset(attrib, 0, sizeof(*attrib));
     attrib->type = codec;

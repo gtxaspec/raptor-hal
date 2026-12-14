@@ -435,7 +435,13 @@ static int i6c_bind_collapse(infinity6c_state_t *st, const rss_cell_t *src, cons
         if (dst->group < 0 || dst->group >= I6C_MAX_CHN)
             return RSS_ERR_INVAL;
 
-        st->osd_src_port[dst->group] = i6c_fs_port(st, src->group);
+        {
+            int p = i6c_fs_port(st, src->group);
+
+            /* -1 is "no FS -> OSD yet". A cascade with no port of its own is -2,
+             * so the ENC step can tell the two apart. */
+            st->osd_src_port[dst->group] = p < 0 ? -2 : p;
+        }
         *collapsed = true;
         return RSS_OK;
     }
@@ -448,6 +454,10 @@ static int i6c_bind_collapse(infinity6c_state_t *st, const rss_cell_t *src, cons
         *port = st->osd_src_port[src->group];
         *chn = dst->group;
 
+        if (*port == -2) {
+            *port = -1; /* cascade, no scaler port */
+            return RSS_OK;
+        }
         if (*port < 0) {
             HAL_LOG_ERR("bind: OSD %d -> ENC %d without a preceding FS -> OSD", src->group,
                         dst->group);
@@ -482,7 +492,9 @@ static int hal_bind(void *ctx, const rss_cell_t *src, const rss_cell_t *dst)
     if (collapsed)
         return RSS_OK; /* Recorded; the OSD -> ENC step does the work. */
 
-    if (port < 0 || port >= I6C_MAX_CHN || chn < 0 || chn >= I6C_MAX_CHN)
+    /* -1 is a cascade with no scaler port (i6c_fs_port). i6c_bind_scl_to_venc
+     * turns that into VENC -> VENC. */
+    if (port < -1 || port >= I6C_MAX_CHN || chn < 0 || chn >= I6C_MAX_CHN)
         return RSS_ERR_INVAL;
     if (!st->enc[chn].created)
         return RSS_ERR_NOENT;

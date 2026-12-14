@@ -444,7 +444,8 @@ static void test_a_borrowed_port_is_not_this_channel(void)
 
 static int g_fail_port = -1;
 
-static int fake_set_port_param(uint32_t dev, uint32_t chn, uint32_t port, mi3_scl_port_param_t *param)
+static int fake_set_port_param(uint32_t dev, uint32_t chn, uint32_t port,
+                              mi3_scl_port_param_t *param)
 {
     (void)dev;
     (void)chn;
@@ -511,6 +512,12 @@ static void test_a_third_stream_does_not_take_the_subs_port(void)
     CHECK(hal_fs_destroy_channel(&hal, 2) == RSS_OK, "destroying channel 2");
     CHECK(st.fs[2].configured && !st.fs[2].shadow && st.fs_port_of[1] == 2,
           "leaves the sub's port");
+    refs = (int)st.pipeline_refs;
+    CHECK(hal_fs_destroy_channel(&hal, 2) == RSS_OK, "a second destroy");
+    CHECK((int)st.pipeline_refs == refs, "does not take another pipeline ref");
+    CHECK(st.fs[2].configured && st.fs[2].enabled, "and does not stop the sub's port");
+    CHECK(hal_fs_set_channel_attr(&hal, 2, &cfg) == RSS_OK, "set-attr after destroy");
+    CHECK(st.fs[2].width == 0, "does not resize the borrowed port");
 
     unsetenv("RSS_I6C_SUB_SOURCE");
     fs_ready(&st, &hal);

@@ -386,6 +386,24 @@ static void bring_up_both(rss_hal_ctx_t *ctx, infinity6c_state_t *st)
  * TESTS
  * ================================================================ */
 
+/* A third stream with no scaler port left binds VENC to VENC, not to the sub's port. */
+static void test_a_portless_channel_cascades(void)
+{
+    infinity6c_state_t st;
+    rss_hal_ctx_t ctx;
+    rss_video_config_t cfg;
+
+    reset(&st, &ctx);
+    bring_up_stream(&ctx, &st, 0, 1920, 1080);
+    trace_reset();
+    cfg = video_cfg(640, 360);
+    CHECK(hal_enc_create_channel(&ctx, 2, &cfg) == RSS_OK, "create chn 2");
+    CHECK(i6c_bind_scl_to_venc(&st, -1, 2, 0) == RSS_OK, "bind with no port");
+    CHECK(st.enc[2].cascade && st.enc[2].cascade_src == 0, "cascades off the main");
+    CHECK(at("bind(venc0:0.0->venc0:2,ring,25fps)") >= 0, "VENC to VENC, got:\n%s", g_trace);
+    CHECK(strstr(g_trace, "bind(scl") == NULL, "no SCL bind, got:\n%s", g_trace);
+}
+
 static void test_the_sub_cascades_off_the_main(void)
 {
     infinity6c_state_t st;
@@ -767,10 +785,26 @@ static void test_the_buffer_divisor_comes_from_its_variable(void)
     CHECK(buf_size_with("RSS_I6C_VENC_BUF_DIV", "3") == px / 4, "3: want %u", px / 4);
     CHECK(strstr(g_log, "RSS_I6C_VENC_BUF_DIV=3 is not 1, 2 or 4 -- using 4") != NULL,
           "3: no warning:\n%s", g_log);
+    {
+        rss_video_config_t cfg;
+        mi3_venc_attr_t attrib;
+
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.width = 640;
+        cfg.height = 360;
+        cfg.codec = RSS_CODEC_JPEG;
+        setenv("RSS_I6C_VENC_BUF_DIV", "3", 1);
+        log_reset();
+        i6c_enc_fill_attrib(&attrib, &cfg, MI3_VENC_MODTYPE_JPEGE);
+        unsetenv("RSS_I6C_VENC_BUF_DIV");
+        CHECK(g_log_len == 0, "JPEG warned about a divisor it does not use:\n%s", g_log);
+        CHECK(attrib.attr_jpeg.buf_size == 640u * 360u, "JPEG keeps a byte per pixel");
+    }
 }
 
 int main(void)
 {
+    test_a_portless_channel_cascades();
     test_the_sub_cascades_off_the_main();
     test_destroying_the_main_unhooks_the_sub_first();
     test_the_new_main_takes_the_waiting_sub();

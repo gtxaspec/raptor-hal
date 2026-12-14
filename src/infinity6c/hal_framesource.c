@@ -1313,7 +1313,9 @@ int i6c_fs_port(const infinity6c_state_t *st, int chn)
         return chn;
     if (st->fs_port_of[chn] >= 0)
         return st->fs_port_of[chn];
-    if (st->fs_cascade[chn] && i6c_fs_index_borrowed(st, chn))
+    /* Still -1 after the cascade flag is cleared, so a second destroy does not
+     * treat the other channel's port as this one. */
+    if (i6c_fs_index_borrowed(st, chn))
         return -1;
     return chn;
 }
@@ -1337,7 +1339,8 @@ static bool i6c_fs_chn_busy(const infinity6c_state_t *st, int chn)
     return true;
 }
 
-/* A cascade sub. Leave a borrowed live port, or a snapshot, alone. */
+/* A cascade sub. A borrowed live port is not written. A snapshot that is not
+ * borrowed gets shadow set beside it. */
 static void i6c_fs_mark_cascade(infinity6c_state_t *st, int chn)
 {
     st->fs_cascade[chn] = true;
@@ -1539,6 +1542,8 @@ int hal_fs_destroy_channel(void *ctx, int chn)
     port = i6c_fs_port(st, chn);
 
     if (port < 0) {
+        if (!st->fs_cascade[chn])
+            return RSS_OK;
         st->fs_cascade[chn] = false;
         i6c_pipeline_destroy(st);
         return RSS_OK;
