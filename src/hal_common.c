@@ -128,6 +128,7 @@ extern int hal_fs_set_channel_attr(void *ctx, int chn, const rss_fs_config_t *cf
 extern int hal_fs_destroy_channel(void *ctx, int chn);
 extern int hal_fs_enable_channel(void *ctx, int chn);
 extern int hal_fs_disable_channel(void *ctx, int chn);
+extern int hal_fs_check_rotation(void *ctx, int chn, const rss_fs_config_t *cfg, int degrees);
 extern int hal_fs_set_rotation(void *ctx, int chn, int degrees);
 extern int hal_fs_set_fifo(void *ctx, int chn, int depth);
 extern int hal_fs_get_frame(void *ctx, int chn, void **frame_data, rss_frame_info_t *info);
@@ -855,6 +856,9 @@ static const rss_hal_ops_t g_ops = {
     .fs_destroy_channel = hal_fs_destroy_channel,
     .fs_enable_channel = hal_fs_enable_channel,
     .fs_disable_channel = hal_fs_disable_channel,
+#ifdef PLATFORM_T41
+    .fs_check_rotation = hal_fs_check_rotation,
+#endif
     .fs_set_rotation = hal_fs_set_rotation,
     .fs_set_fifo = hal_fs_set_fifo,
     .fs_get_frame = hal_fs_get_frame,

@@ -100,8 +100,58 @@ TEST null_count_is_invalid(void)
     PASS();
 }
 
+static int rotation_check(const char *mode, int chn, const rss_fs_config_t *cfg, int degrees)
+{
+    write_param(mode);
+    int ret = hal_direct_check_i2d(path, chn, cfg, degrees);
+    unlink(path);
+    return ret;
+}
+
+TEST i2d_accepts_quarter_turns(void)
+{
+    const rss_fs_config_t main_cfg = {.width = 2560, .height = 1440, .pixfmt = RSS_PIXFMT_NV12};
+    const rss_fs_config_t sub_cfg = {.width = 640, .height = 360, .pixfmt = RSS_PIXFMT_NV12};
+    ASSERT_EQ(RSS_OK, rotation_check("0\n", 0, &main_cfg, 270));
+    ASSERT_EQ(RSS_OK, rotation_check("0", 1, &sub_cfg, 90));
+    PASS();
+}
+
+TEST i2d_requires_memory_path(void)
+{
+    const rss_fs_config_t cfg = {.width = 1920, .height = 1080, .pixfmt = RSS_PIXFMT_NV12};
+    ASSERT_EQ(RSS_ERR_NOTSUP, rotation_check("1\n", 0, &cfg, 270));
+    ASSERT_EQ(RSS_ERR_NOTSUP, rotation_check("2\n", 1, &cfg, 90));
+    ASSERT_EQ(RSS_ERR_IO, rotation_check("unknown\n", 0, &cfg, 270));
+    ASSERT_EQ(RSS_ERR_NOTSUP, hal_direct_check_i2d("/nonexistent/direct_mode", 0, &cfg, 90));
+    PASS();
+}
+
+TEST i2d_rejects_invalid_input(void)
+{
+    rss_fs_config_t cfg = {.width = 1920, .height = 1080, .pixfmt = RSS_PIXFMT_NV12};
+    ASSERT_EQ(RSS_ERR_INVAL, rotation_check("0", 0, NULL, 90));
+    ASSERT_EQ(RSS_ERR_INVAL, rotation_check("0", -1, &cfg, 90));
+    ASSERT_EQ(RSS_ERR_INVAL, rotation_check("0", 2, &cfg, 90));
+    ASSERT_EQ(RSS_ERR_INVAL, rotation_check("0", 0, &cfg, 0));
+    ASSERT_EQ(RSS_ERR_INVAL, rotation_check("0", 0, &cfg, 180));
+    cfg.width = 1918;
+    ASSERT_EQ(RSS_ERR_INVAL, rotation_check("0", 0, &cfg, 90));
+    cfg.width = 0;
+    ASSERT_EQ(RSS_ERR_INVAL, rotation_check("0", 0, &cfg, 90));
+    cfg.width = 1920;
+    cfg.height = 1078;
+    ASSERT_EQ(RSS_ERR_INVAL, rotation_check("0", 0, &cfg, 270));
+    cfg.height = 0;
+    ASSERT_EQ(RSS_ERR_INVAL, rotation_check("0", 0, &cfg, 270));
+    PASS();
+}
+
 SUITE(direct_suite)
 {
+    RUN_TEST(i2d_accepts_quarter_turns);
+    RUN_TEST(i2d_requires_memory_path);
+    RUN_TEST(i2d_rejects_invalid_input);
     RUN_TEST(direct_one_sensor);
     RUN_TEST(direct_off);
     RUN_TEST(direct_four_sensors);
