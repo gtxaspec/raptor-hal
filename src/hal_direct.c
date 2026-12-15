@@ -29,3 +29,17 @@ int hal_direct_sensors_from_file(const char *path, int *count)
     *count = (int)v;
     return RSS_OK;
 }
+
+int hal_direct_check_i2d(const char *path, int chn, const rss_fs_config_t *cfg, int degrees)
+{
+    if (!cfg || chn < 0 || chn > 1 || (degrees != 90 && degrees != 270))
+        return RSS_ERR_INVAL;
+    if (!cfg->width || !cfg->height || cfg->width % 8 || cfg->height % 8)
+        return RSS_ERR_INVAL;
+
+    int direct;
+    int ret = hal_direct_sensors_from_file(path, &direct);
+    if (ret != RSS_OK)
+        return ret;
+    return direct == 0 ? RSS_OK : RSS_ERR_NOTSUP;
+}

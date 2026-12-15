@@ -13,4 +13,7 @@
  * is left alone on any error. */
 int hal_direct_sensors_from_file(const char *path, int *count);
 
+/* The I2D engine needs memory-backed source frames. */
+int hal_direct_check_i2d(const char *path, int chn, const rss_fs_config_t *cfg, int degrees);
+
 #endif

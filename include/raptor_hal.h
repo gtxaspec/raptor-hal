@@ -1384,6 +1384,11 @@ typedef struct rss_hal_ops {
      */
     int (*isp_get_knob_caps)(void *ctx, const char *name, rss_isp_knob_t *caps);
 
+    /* Before channel creation, check a clockwise quarter turn (90 or 270
+     * degrees) without changing device state. The config describes the
+     * pre-rotation frame. A NULL op means there is no supported path. */
+    int (*fs_check_rotation)(void *ctx, int chn, const rss_fs_config_t *cfg, int degrees);
+
 } rss_hal_ops_t;
 
 /* ================================================================
