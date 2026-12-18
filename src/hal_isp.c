@@ -612,6 +612,26 @@ int hal_isp_get_exposure(void *ctx, rss_exposure_t *exposure)
  * (128 = neutral, >128 stronger, <128 weaker).
  * ================================================================ */
 
+/*
+ * Gen3 strength setters share one 16-slot ratio table that
+ * IMP_ISP_Tuning_SetModule_Ratio() writes as a whole. Always
+ * read-modify-write the requested slot so a strength update
+ * never disables or resets the other modules' ratios (sinter,
+ * temper, DPC, DRC and defog share this API).
+ * Set and get use the same scale: 0-255 with 128 = neutral,
+ * matching the value returned by GetModule_Ratio().
+ */
+static int hal_module_ratio_set(IMPISPModuleRatioArrayList slot, uint8_t ratio)
+{
+    IMPISPModuleRatioAttr attr;
+    int ret = IMP_ISP_Tuning_GetModule_Ratio(IMPVI_MAIN, &attr);
+    if (ret != 0)
+        return ret;
+    attr.ratio_attr[slot].en = IMPISP_TUNING_OPS_MODE_ENABLE;
+    attr.ratio_attr[slot].ratio = ratio;
+    return IMP_ISP_Tuning_SetModule_Ratio(IMPVI_MAIN, &attr);
+}
+
 int hal_isp_set_sinter_strength(void *ctx, int val)
 {
     (void)ctx;
@@ -622,11 +642,7 @@ int hal_isp_set_sinter_strength(void *ctx, int val)
 
 #if defined(HAL_HYBRID_SDK) || defined(PLATFORM_T40) || defined(PLATFORM_T41)
     /* Gen3: strength maps to the SINTER ratio slot (128 = neutral) */
-    IMPISPModuleRatioAttr ratio;
-    memset(&ratio, 0, sizeof(ratio));
-    ratio.ratio_attr[IMP_ISP_MODULE_SINTER].en = IMPISP_TUNING_OPS_MODE_ENABLE;
-    ratio.ratio_attr[IMP_ISP_MODULE_SINTER].ratio = v;
-    return IMP_ISP_Tuning_SetModule_Ratio(IMPVI_MAIN, &ratio);
+    return hal_module_ratio_set(IMP_ISP_MODULE_SINTER, v);
 #elif defined(PLATFORM_T20) || defined(PLATFORM_T21) || defined(PLATFORM_T23) ||                     \
     defined(PLATFORM_T30) || defined(PLATFORM_T31)
     return IMP_ISP_Tuning_SetSinterStrength((uint32_t)v);
@@ -654,11 +670,7 @@ int hal_isp_set_temper_strength(void *ctx, int val)
 
 #if defined(HAL_HYBRID_SDK) || defined(PLATFORM_T40) || defined(PLATFORM_T41)
     /* Gen3: strength maps to the TEMPER ratio slot (128 = neutral) */
-    IMPISPModuleRatioAttr ratio;
-    memset(&ratio, 0, sizeof(ratio));
-    ratio.ratio_attr[IMP_ISP_MODULE_TEMPER].en = IMPISP_TUNING_OPS_MODE_ENABLE;
-    ratio.ratio_attr[IMP_ISP_MODULE_TEMPER].ratio = v;
-    return IMP_ISP_Tuning_SetModule_Ratio(IMPVI_MAIN, &ratio);
+    return hal_module_ratio_set(IMP_ISP_MODULE_TEMPER, v);
 #elif defined(PLATFORM_T20) || defined(PLATFORM_T21) || defined(PLATFORM_T23) ||                     \
     defined(PLATFORM_T30) || defined(PLATFORM_T31)
     return IMP_ISP_Tuning_SetTemperStrength((uint32_t)v);
