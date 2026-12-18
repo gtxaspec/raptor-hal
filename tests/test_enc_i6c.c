@@ -131,6 +131,13 @@ int i6c_fs_enable_port(infinity6c_state_t *st, int port)
     return RSS_OK;
 }
 
+int i6c_fs_disable_port(infinity6c_state_t *st, int port)
+{
+    (void)st;
+    (void)port;
+    return RSS_OK;
+}
+
 void i6c_fs_release_port(infinity6c_state_t *st, int port)
 {
     (void)st;
@@ -378,6 +385,26 @@ static void bring_up_both(rss_hal_ctx_t *ctx, infinity6c_state_t *st)
 /* ================================================================
  * TESTS
  * ================================================================ */
+
+/* A third stream with no scaler port left binds VENC to VENC, not to the sub's port. */
+static void test_a_portless_channel_cascades(void)
+{
+    infinity6c_state_t st;
+    rss_hal_ctx_t ctx;
+    rss_video_config_t cfg;
+
+    reset(&st, &ctx);
+    bring_up_stream(&ctx, &st, 0, 1920, 1080);
+    trace_reset();
+    cfg = video_cfg(640, 360);
+    CHECK(hal_enc_create_channel(&ctx, 2, &cfg) == RSS_OK, "create chn 2");
+    CHECK(i6c_bind_scl_to_venc(&st, -1, 2, 0) == RSS_OK, "bind with no port");
+    CHECK(st.enc[2].cascade && st.enc[2].cascade_src == 0, "cascades off the main");
+    CHECK(at("bind(venc0:0.0->venc0:2,ring,25fps)") >= 0, "VENC to VENC, got:\n%s", g_trace);
+    CHECK(strstr(g_trace, "bind(scl") == NULL, "no SCL bind, got:\n%s", g_trace);
+    CHECK(hal_enc_create_group(&ctx, 4) == RSS_ERR_INVAL, "encoder group 4 is refused");
+    CHECK(hal_enc_create_group(&ctx, 3) == RSS_OK, "encoder group 3 is the last");
+}
 
 static void test_the_sub_cascades_off_the_main(void)
 {
@@ -717,8 +744,85 @@ static void test_qp_bounds_are_not_inverted(void)
     }
 }
 
+/*
+ * RSS_I6C_VENC_BUF_DIV, read by name at each channel's attribute: a 2560x1440
+ * H.265 channel holds a quarter of a byte per pixel unset, a byte per pixel at 1;
+ * the name before RSS_I6C_ is not read; a value other than 1, 2 and 4 is named in a
+ * warning and gives the quarter.
+ */
+static unsigned int buf_size_with(const char *name, const char *val)
+{
+    rss_video_config_t cfg;
+    mi3_venc_attr_t attrib;
+
+    unsetenv("RSS_I6C_VENC_BUF_DIV");
+    unsetenv("RSS_VENC_BUF_DIV");
+    if (name)
+        setenv(name, val, 1);
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.width = 2560;
+    cfg.height = 1440;
+    cfg.rc_mode = RSS_RC_VBR;
+    log_reset();
+    i6c_enc_fill_attrib(&attrib, &cfg, MI3_VENC_MODTYPE_H265E);
+    unsetenv("RSS_I6C_VENC_BUF_DIV");
+    unsetenv("RSS_VENC_BUF_DIV");
+    return attrib.attr_h264e.buf_size;
+}
+
+static void test_the_buffer_divisor_comes_from_its_variable(void)
+{
+    unsigned int px = 2560 * 1440;
+
+    CHECK(buf_size_with(NULL, NULL) == px / 4, "unset: want %u", px / 4);
+    CHECK(g_log_len == 0, "unset warned:\n%s", g_log);
+    CHECK(buf_size_with("RSS_I6C_VENC_BUF_DIV", "1") == px, "1: want %u", px);
+    CHECK(g_log_len == 0, "1 warned:\n%s", g_log);
+    CHECK(buf_size_with("RSS_I6C_VENC_BUF_DIV", "2") == px / 2, "2: want %u", px / 2);
+    CHECK(g_log_len == 0, "2 warned:\n%s", g_log);
+    CHECK(buf_size_with("RSS_I6C_VENC_BUF_DIV", "4") == px / 4, "4: want %u", px / 4);
+    CHECK(g_log_len == 0, "4 warned:\n%s", g_log);
+    CHECK(buf_size_with("RSS_VENC_BUF_DIV", "1") == px / 4, "old name read");
+    CHECK(g_log_len == 0, "old name warned:\n%s", g_log);
+    CHECK(buf_size_with("RSS_I6C_VENC_BUF_DIV", "3") == px / 4, "3: want %u", px / 4);
+    CHECK(strstr(g_log, "RSS_I6C_VENC_BUF_DIV=3 is not 1, 2 or 4 -- using 4") != NULL,
+          "3: no warning:\n%s", g_log);
+    {
+        rss_video_config_t cfg;
+        mi3_venc_attr_t attrib;
+
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.width = 640;
+        cfg.height = 360;
+        cfg.codec = RSS_CODEC_JPEG;
+        setenv("RSS_I6C_VENC_BUF_DIV", "3", 1);
+        log_reset();
+        i6c_enc_fill_attrib(&attrib, &cfg, MI3_VENC_MODTYPE_JPEGE);
+        unsetenv("RSS_I6C_VENC_BUF_DIV");
+        CHECK(g_log_len == 0, "JPEG warned about a divisor it does not use:\n%s", g_log);
+        CHECK(attrib.attr_jpeg.buf_size == 640u * 360u, "JPEG keeps a byte per pixel");
+    }
+    {
+        rss_video_config_t cfg;
+        mi3_venc_attr_t attrib;
+
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.width = 640;
+        cfg.height = 360;
+        cfg.buf_size = 777;
+        cfg.rc_mode = RSS_RC_VBR;
+        setenv("RSS_I6C_VENC_BUF_DIV", "3", 1);
+        log_reset();
+        i6c_enc_fill_attrib(&attrib, &cfg, MI3_VENC_MODTYPE_H265E);
+        unsetenv("RSS_I6C_VENC_BUF_DIV");
+        CHECK(g_log_len == 0, "a named buf_size warned:\n%s", g_log);
+        CHECK(attrib.attr_h264e.buf_size == 777, "the named size is what is stored");
+    }
+}
+
 int main(void)
 {
+    test_a_portless_channel_cascades();
     test_the_sub_cascades_off_the_main();
     test_destroying_the_main_unhooks_the_sub_first();
     test_the_new_main_takes_the_waiting_sub();
@@ -730,6 +834,7 @@ int main(void)
     test_a_sub_larger_than_its_main_says_so();
     test_rc_modes_use_the_drivers_numbering();
     test_qp_bounds_are_not_inverted();
+    test_the_buffer_divisor_comes_from_its_variable();
 
     if (failures) {
         printf("test_enc_i6c: %d failure(s)\n", failures);
