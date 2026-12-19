@@ -133,6 +133,12 @@ int hal_isp_set_temper_strength(void *ctx, int val);
 int hal_isp_get_temper_strength(void *ctx, int *val);
 int hal_isp_set_sharpness(void *ctx, int val);
 int hal_isp_get_sharpness(void *ctx, int *val);
+int hal_isp_set_highlight_depress(void *ctx, int val);
+int hal_isp_get_highlight_depress(void *ctx, int *val);
+int hal_isp_set_backlight_comp(void *ctx, int val);
+int hal_isp_get_backlight_comp(void *ctx, int *val);
+int hal_isp_set_wb(void *ctx, const rss_wb_config_t *wb);
+int hal_isp_get_wb(void *ctx, rss_wb_config_t *wb);
 int hal_isp_set_defog(void *ctx, int enable);
 int hal_isp_set_defog_strength(void *ctx, int val);
 int hal_isp_set_defog_strength_adv(void *ctx, const void *defog_attr);
@@ -714,15 +720,18 @@ static const rss_hal_ops_t g_ops = {
      * image knobs, the ISP channel's parameter block for orientation and 3DNR,
      * and MI_SNR for the sensor rate; hal_isp.c's header says which is which.
      *
-     * What is absent is absent on purpose. Manual white balance, DPC, hue,
-     * highlight depress and backlight compensation have no counterpart bound
-     * yet. RSS_HAL_CALL answers all of them RSS_ERR_NOTSUP, which rvd treats as
-     * "this SoC does not have it" rather than as a fault.
+     * What is absent is absent on purpose. DPC and hue have no counterpart
+     * bound yet, and the white-balance presets would need a colour temperature
+     * per preset name, which nothing here supplies. RSS_HAL_CALL answers
+     * them RSS_ERR_NOTSUP, which rvd treats as "this SoC does not have it"
+     * rather than as a fault.
      *
-     * Brightness, contrast and saturation are all three here, and none of them
-     * is MI's module of that name. They are composed into the colour transform
-     * -- one matrix with no per-gain curve to spend -- so the modules keep
-     * running in auto and the knob scales what they produce. Saturation was
+     * Brightness, contrast and saturation are all three here. They are composed
+     * into the colour transform -- one matrix with no per-gain curve to spend --
+     * so the modules keep running in auto and the knob scales what they
+     * produce. A tuning whose ColorTransEX preset takes that matrix out of the
+     * path gets them as curve knobs on MI's own modules instead, which also
+     * stay in auto: see THE VENDOR CURVES in hal_isp.c. Saturation was
      * withdrawn while MI's own module was the only way to reach it, because
      * every shipped tuning varies it across gain and manual mode would trade
      * that curve for a constant; it is published now because that cost is gone,
@@ -737,13 +746,21 @@ static const rss_hal_ops_t g_ops = {
     .isp_set_saturation = hal_isp_set_saturation,
     .isp_get_saturation = hal_isp_get_saturation,
     /*
-     * Sharpness is absent, and what costs too much is not the per-gain curve
-     * that DRC below pays -- it is the rest of the module. Measured on an
-     * SSC377QE + IMX335: gradient energy 4790 with the knob left alone, 1224 at
-     * sharpness 0, 1794 at sharpness 127. Every point of the published range is
-     * a third of what the tuning was already doing, and the maximum is softer
-     * than not touching it. See the note above hal_isp_set_sharpness.
+     * Sharpness scales the six pre-gains in each of the tuning's sixteen gain
+     * entries and never leaves auto, so the rest of the module -- the edge gain
+     * and the weights the manual block would have swapped out -- stays the
+     * tuner's. See the note above hal_isp_set_sharpness.
      */
+    .isp_set_sharpness = hal_isp_set_sharpness,
+    .isp_get_sharpness = hal_isp_get_sharpness,
+    /* The AE's extended exposure strategy; see hal_isp_set_highlight_depress. */
+    .isp_set_highlight_depress = hal_isp_set_highlight_depress,
+    .isp_get_highlight_depress = hal_isp_get_highlight_depress,
+    .isp_set_backlight_comp = hal_isp_set_backlight_comp,
+    .isp_get_backlight_comp = hal_isp_get_backlight_comp,
+    /* Auto or manual gains, in MI's 1024-per-unit; see hal_isp_set_wb. */
+    .isp_set_wb = hal_isp_set_wb,
+    .isp_get_wb = hal_isp_get_wb,
     /*
      * DRC is MI's WDR module, and it is the one knob here that still pays the
      * per-gain curve: WDR's Strength varies across gain in every bin and there
