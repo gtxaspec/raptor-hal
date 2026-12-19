@@ -104,6 +104,8 @@ static int fake_get_fps(unsigned int device, unsigned int *fps)
 static uint8_t g_sharp[MI3_ISP_SHARPNESS_SIZE];
 static int g_sharp_sets;
 static int g_sharp_get_ret, g_sharp_set_ret;
+/* Run once inside the next sharpness read: another thread's set landing mid-flush. */
+static void (*g_sharp_get_hook)(void);
 
 static int fake_get_sharp(unsigned int device, unsigned int channel, void *payload)
 {
@@ -112,6 +114,12 @@ static int fake_get_sharp(unsigned int device, unsigned int channel, void *paylo
     if (g_sharp_get_ret)
         return g_sharp_get_ret;
     memcpy(payload, g_sharp, sizeof(g_sharp));
+    if (g_sharp_get_hook) {
+        void (*hook)(void) = g_sharp_get_hook;
+
+        g_sharp_get_hook = NULL;
+        hook();
+    }
     return 0;
 }
 
@@ -395,6 +403,116 @@ static void reset_ct_rows(void)
         g_ct.val[i] = RSS_ISP_AUTO;
 }
 
+/*
+ * The vendor curve modules, the exposure strategy and the white balance: byte
+ * stores like the rest, seeded with what the MC-A85's GC8613 tuning holds.
+ */
+static uint8_t g_bri[MI3_ISP_LEVEL_SIZE];
+static uint8_t g_con[MI3_ISP_LEVEL_SIZE];
+static uint8_t g_sat[MI3_ISP_SATURATION_SIZE];
+static uint8_t g_strx[MI3_ISP_AE_STRATEGY_EX_SIZE];
+static uint8_t g_awb[MI3_ISP_AWB_ATTR_SIZE];
+static int g_strx_sets;
+
+#define FAKE_STORE(name, store, counter)                                                           \
+    static int fake_get_##name(unsigned int d, unsigned int c, void *p)                            \
+    {                                                                                              \
+        (void)d;                                                                                   \
+        (void)c;                                                                                   \
+        memcpy(p, store, sizeof(store));                                                           \
+        return 0;                                                                                  \
+    }                                                                                              \
+    static int fake_set_##name(unsigned int d, unsigned int c, void *p)                            \
+    {                                                                                              \
+        (void)d;                                                                                   \
+        (void)c;                                                                                   \
+        counter;                                                                                   \
+        memcpy(store, p, sizeof(store));                                                           \
+        return 0;                                                                                  \
+    }
+
+FAKE_STORE(bri, g_bri, (void)0)
+FAKE_STORE(con, g_con, (void)0)
+FAKE_STORE(sat, g_sat, (void)0)
+FAKE_STORE(strx, g_strx, g_strx_sets++)
+FAKE_STORE(awb, g_awb, (void)0)
+
+/* The GC8613's brightness levels and saturation AllStr by gain entry. */
+static const uint16_t g_bri_curve[16] = {52, 52, 52, 52, 52, 50, 50, 50,
+                                         50, 50, 50, 50, 50, 50, 50, 50};
+static const uint16_t g_sat_curve[16] = {42, 42, 42, 42, 40, 40, 38, 36,
+                                         36, 36, 32, 30, 30, 28, 28, 28};
+
+static uint32_t level_at(const uint8_t *store, unsigned int i)
+{
+    return i6c_iq_read(store, MI3_ISP_LEVEL_AUTO_OFF + i * MI3_ISP_LEVEL_ENTRY_SIZE, 4);
+}
+
+static uint32_t allstr_at(const uint8_t *store, unsigned int i)
+{
+    return i6c_iq_read(store, MI3_ISP_SATURATION_AUTO_OFF + i * MI3_ISP_SATURATION_ENTRY_SIZE, 1);
+}
+
+static void reset_vendor_rows(void)
+{
+    unsigned int i;
+
+    reset_row(IQ_BRIGHTNESS_MOD, fake_get_bri, fake_set_bri);
+    reset_row(IQ_CONTRAST_MOD, fake_get_con, fake_set_con);
+    reset_row(IQ_SATURATION_MOD, fake_get_sat, fake_set_sat);
+    reset_row(AE_STRATEGY_EX, fake_get_strx, fake_set_strx);
+    reset_row(AWB_ATTR, fake_get_awb, fake_set_awb);
+
+    memset(g_bri, 0, sizeof(g_bri));
+    memset(g_con, 0, sizeof(g_con));
+    memset(g_sat, 0, sizeof(g_sat));
+    i6c_iq_write(g_bri, MI3_ISP_IQ_ENABLE_OFF, 4, 1);
+    i6c_iq_write(g_con, MI3_ISP_IQ_ENABLE_OFF, 4, 1);
+    i6c_iq_write(g_sat, MI3_ISP_IQ_ENABLE_OFF, 4, 1);
+    for (i = 0; i < 16; i++) {
+        i6c_iq_write(g_bri, MI3_ISP_LEVEL_AUTO_OFF + i * 4, 4, g_bri_curve[i]);
+        i6c_iq_write(g_con, MI3_ISP_LEVEL_AUTO_OFF + i * 4, 4, 50);
+        i6c_iq_write(g_sat, MI3_ISP_SATURATION_AUTO_OFF + i * MI3_ISP_SATURATION_ENTRY_SIZE, 1,
+                     g_sat_curve[i]);
+        /* a neighbour that must not move: ByYsft[0] */
+        i6c_iq_write(g_sat, MI3_ISP_SATURATION_AUTO_OFF + i * MI3_ISP_SATURATION_ENTRY_SIZE + 1, 1,
+                     3);
+    }
+    i6c_iq_write(g_bri, MI3_ISP_LEVEL_AUTO_OFF + 16 * 4, 4, 39); /* manual, unused */
+
+    /*
+     * The GC8613's StrategyEx as read back live: disabled, target mode, the
+     * bright-tone set filled, the dark-tone set a placeholder (sixteen points,
+     * only the first filled: Y 5, 5 %, toward Y 1.0).
+     */
+    memset(g_strx, 0, sizeof(g_strx));
+    i6c_iq_write(g_strx, MI3_ISP_AE_STRATEGY_EX_MODE_OFF, 4, 1);
+    i6c_iq_write(g_strx, MI3_ISP_AE_STRATEGY_EX_BT_NUM_OFF, 2, 16);
+    for (i = 0; i < 16; i++) {
+        i6c_iq_write(g_strx, MI3_ISP_AE_STRATEGY_EX_BT_THDY_OFF + 4 * i, 4, 140);
+        i6c_iq_write(g_strx, MI3_ISP_AE_STRATEGY_EX_BT_PERCENT_OFF + 4 * i, 4, 40);
+        i6c_iq_write(g_strx, MI3_ISP_AE_STRATEGY_EX_BT_TARGET_OFF + 4 * i, 4, 400);
+    }
+    i6c_iq_write(g_strx, MI3_ISP_AE_STRATEGY_EX_DT_NUM_OFF, 2, 16);
+    i6c_iq_write(g_strx, MI3_ISP_AE_STRATEGY_EX_DT_THDY_OFF, 4, 5);
+    i6c_iq_write(g_strx, MI3_ISP_AE_STRATEGY_EX_DT_PERCENT_OFF, 4, 50);
+    i6c_iq_write(g_strx, MI3_ISP_AE_STRATEGY_EX_DT_TARGET_OFF, 4, 10);
+    g_strx_sets = 0;
+
+    memset(g_awb, 0, sizeof(g_awb));
+    for (i = 0; i < 4; i++)
+        i6c_iq_write(g_awb, MI3_ISP_AWB_ATTR_RGAIN_OFF + 2 * i, 2, 1024);
+
+    for (i = 0; i < CURVE_COUNT; i++) {
+        g_curve[i].fresh = false;
+        g_curve[i].written = false;
+        g_curve[i].base_valid = false;
+    }
+    g_sharp_val = RSS_ISP_AUTO;
+    memset(&g_strat, 0, sizeof(g_strat));
+    memset(&g_wb, 0, sizeof(g_wb));
+}
+
 static void reset(infinity6c_state_t *st)
 {
     memset(st, 0, sizeof(*st));
@@ -424,6 +542,7 @@ static void reset(infinity6c_state_t *st)
      * else that reaches the flush would otherwise resolve a NULL getter.
      */
     reset_ct_rows();
+    reset_vendor_rows();
 
     /* The tuning binary's own envelope on this board: a 100 ms ceiling, which
      * at 8.08 us a line is VMAX 12376 and about 8 fps. */
@@ -528,13 +647,13 @@ static void test_a_vector_knob_scales_every_field_about_its_own_baseline(void)
     unsigned int i;
 
     arm(&ctx, &st);
-    CHECK(hal_isp_set_sharpness(&ctx, 100) == RSS_OK, "set must succeed");
+    CHECK(i6c_iq_set_scalar(&ctx, IQ_SHARPNESS, 100) == RSS_OK, "set must succeed");
     for (i = 0; i < 6; i++)
         CHECK(run_at(g_sharp, SHARP_RUN, 1, i) == up[i], "field %u: want %u, got %u", i, up[i],
               run_at(g_sharp, SHARP_RUN, 1, i));
 
     arm(&ctx, &st);
-    CHECK(hal_isp_set_sharpness(&ctx, 30) == RSS_OK, "set must succeed");
+    CHECK(i6c_iq_set_scalar(&ctx, IQ_SHARPNESS, 30) == RSS_OK, "set must succeed");
     for (i = 0; i < 6; i++)
         CHECK(run_at(g_sharp, SHARP_RUN, 1, i) == down[i], "field %u: want %u, got %u", i, down[i],
               run_at(g_sharp, SHARP_RUN, 1, i));
@@ -542,14 +661,14 @@ static void test_a_vector_knob_scales_every_field_about_its_own_baseline(void)
     /* The ends are MI's, not the tuning's: 255 is every field at the ceiling
      * and 0 is the module contributing nothing. */
     arm(&ctx, &st);
-    CHECK(hal_isp_set_sharpness(&ctx, MI3_ISP_SHARPNESS_STRENGTH_MAX) == RSS_OK,
+    CHECK(i6c_iq_set_scalar(&ctx, IQ_SHARPNESS, MI3_ISP_SHARPNESS_STRENGTH_MAX) == RSS_OK,
           "set must succeed");
     for (i = 0; i < 6; i++)
         CHECK(run_at(g_sharp, SHARP_RUN, 1, i) == MI3_ISP_SHARPNESS_STRENGTH_MAX,
               "field %u must reach the ceiling, got %u", i, run_at(g_sharp, SHARP_RUN, 1, i));
 
     arm(&ctx, &st);
-    CHECK(hal_isp_set_sharpness(&ctx, 0) == RSS_OK, "set must succeed");
+    CHECK(i6c_iq_set_scalar(&ctx, IQ_SHARPNESS, 0) == RSS_OK, "set must succeed");
     for (i = 0; i < 6; i++)
         CHECK(run_at(g_sharp, SHARP_RUN, 1, i) == 0, "field %u must reach the floor, got %u", i,
               run_at(g_sharp, SHARP_RUN, 1, i));
@@ -571,7 +690,7 @@ static void test_neutral_returns_a_vector_row_to_auto_untouched(void)
     /* Manual, as a previous non-neutral set would have left it. */
     i6c_iq_write(g_sharp, MI3_ISP_IQ_OP_TYPE_OFF, 4, MI3_ISP_OP_TYPE_MANUAL);
 
-    CHECK(hal_isp_set_sharpness(&ctx, RSS_ISP_AUTO) == RSS_OK, "set must succeed");
+    CHECK(i6c_iq_set_scalar(&ctx, IQ_SHARPNESS, RSS_ISP_AUTO) == RSS_OK, "set must succeed");
     CHECK(i6c_iq_read(g_sharp, MI3_ISP_IQ_OP_TYPE_OFF, 4) == MI3_ISP_OP_TYPE_AUTO,
           "neutral must select auto");
     for (i = 0; i < 6; i++)
@@ -594,14 +713,14 @@ static void test_a_vector_knob_does_not_compound(void)
     unsigned int i;
 
     arm(&ctx, &st);
-    hal_isp_set_sharpness(&ctx, 100);
-    hal_isp_set_sharpness(&ctx, 100);
-    hal_isp_set_sharpness(&ctx, 80);
+    i6c_iq_set_scalar(&ctx, IQ_SHARPNESS, 100);
+    i6c_iq_set_scalar(&ctx, IQ_SHARPNESS, 100);
+    i6c_iq_set_scalar(&ctx, IQ_SHARPNESS, 80);
     memcpy(twice, g_sharp, sizeof(twice));
 
     /* The same knob reached in one step from the pristine tuning. */
     arm(&ctx, &st);
-    hal_isp_set_sharpness(&ctx, 80);
+    i6c_iq_set_scalar(&ctx, IQ_SHARPNESS, 80);
 
     for (i = 0; i < 6; i++)
         CHECK(run_at(twice, SHARP_RUN, 1, i) == run_at(g_sharp, SHARP_RUN, 1, i),
@@ -622,7 +741,7 @@ static void test_a_tuning_load_relearns_the_baseline(void)
     unsigned int i;
 
     arm(&ctx, &st);
-    hal_isp_set_sharpness(&ctx, 100);
+    i6c_iq_set_scalar(&ctx, IQ_SHARPNESS, 100);
 
     /* A second load: the module reads back as the new binary wrote it. */
     seed_run(g_sharp, sizeof(g_sharp), SHARP_RUN, 1, retuned, 6, MI3_ISP_OP_TYPE_AUTO);
@@ -659,7 +778,7 @@ static void test_an_out_of_range_run_is_refused_whole(void)
     arm(&ctx, &st);
     seed_run(g_sharp, sizeof(g_sharp), SHARP_RUN, 1, bad, 6, MI3_ISP_OP_TYPE_AUTO);
 
-    CHECK(hal_isp_set_sharpness(&ctx, 100) == RSS_OK, "the knob still works");
+    CHECK(i6c_iq_set_scalar(&ctx, IQ_SHARPNESS, 100) == RSS_OK, "the knob still works");
     CHECK(!g_iq[IQ_SHARPNESS].base_valid, "a bad run must not be adopted");
     /* Every field falls back to the row's constant neutral, 63, which is then
      * both the pivot and every field's baseline -- so the run goes flat at
@@ -684,7 +803,7 @@ static void test_a_zero_run_is_a_baseline_not_a_failure(void)
     arm(&ctx, &st);
     seed_run(g_sharp, sizeof(g_sharp), SHARP_RUN, 1, off, 6, MI3_ISP_OP_TYPE_AUTO);
 
-    CHECK(hal_isp_set_sharpness(&ctx, 100) == RSS_OK, "set must succeed");
+    CHECK(i6c_iq_set_scalar(&ctx, IQ_SHARPNESS, 100) == RSS_OK, "set must succeed");
     CHECK(g_iq[IQ_SHARPNESS].base_valid, "zero is in range and must be adopted");
     /* With every baseline at zero the pivot is zero too, so the whole knob is
      * upward from nothing and the field simply becomes what was asked for. */
@@ -693,7 +812,7 @@ static void test_a_zero_run_is_a_baseline_not_a_failure(void)
 
     arm(&ctx, &st);
     seed_run(g_sharp, sizeof(g_sharp), SHARP_RUN, 1, off, 6, MI3_ISP_OP_TYPE_AUTO);
-    CHECK(hal_isp_set_sharpness(&ctx, 30) == RSS_OK, "set must succeed");
+    CHECK(i6c_iq_set_scalar(&ctx, IQ_SHARPNESS, 30) == RSS_OK, "set must succeed");
     CHECK(run_at(g_sharp, SHARP_RUN, 1, 0) == 30, "a smaller ask is still just the ask, got %u",
           run_at(g_sharp, SHARP_RUN, 1, 0));
 }
@@ -717,7 +836,7 @@ static void test_a_baseline_on_the_ceiling_still_scales_down(void)
     st.isp_knobs_live = true;
     seed_run(g_sharp, sizeof(g_sharp), SHARP_RUN, 1, maxed, 6, MI3_ISP_OP_TYPE_AUTO);
 
-    CHECK(hal_isp_set_sharpness(&ctx, 30) == RSS_OK, "set must succeed");
+    CHECK(i6c_iq_set_scalar(&ctx, IQ_SHARPNESS, 30) == RSS_OK, "set must succeed");
     CHECK(run_at(g_sharp, SHARP_RUN, 1, 0) == 30, "the lower half must still move, got %u",
           run_at(g_sharp, SHARP_RUN, 1, 0));
 
@@ -727,7 +846,7 @@ static void test_a_baseline_on_the_ceiling_still_scales_down(void)
     /* And with the pivot itself on the ceiling the whole range is below it, so
      * every value the field can hold is now askable -- where the abstract
      * scale had no headroom above neutral and lost that half entirely. */
-    CHECK(hal_isp_set_sharpness(&ctx, 100) == RSS_OK, "set must succeed");
+    CHECK(i6c_iq_set_scalar(&ctx, IQ_SHARPNESS, 100) == RSS_OK, "set must succeed");
     CHECK(run_at(g_sharp, SHARP_RUN, 1, 0) == 100, "and the upper half too, got %u",
           run_at(g_sharp, SHARP_RUN, 1, 0));
 
@@ -739,7 +858,7 @@ static void test_a_baseline_on_the_ceiling_still_scales_down(void)
      * nothing left to disambiguate.
      */
     val = 0;
-    CHECK(hal_isp_get_sharpness(&ctx, &val) == RSS_OK, "get must succeed");
+    CHECK(i6c_iq_get_scalar(&ctx, IQ_SHARPNESS, &val) == RSS_OK, "get must succeed");
     CHECK(val == 100, "the field reports itself, got %d", val);
 }
 
@@ -760,7 +879,7 @@ static void test_a_vector_write_touches_only_the_run(void)
         i6c_iq_write(g_sharp, SHARP_RUN + i, 1, g_tuned_sharp[i]);
     memcpy(before, g_sharp, sizeof(before));
 
-    CHECK(hal_isp_set_sharpness(&ctx, 100) == RSS_OK, "set must succeed");
+    CHECK(i6c_iq_set_scalar(&ctx, IQ_SHARPNESS, 100) == RSS_OK, "set must succeed");
 
     CHECK(memcmp(before, g_sharp, MI3_ISP_IQ_OP_TYPE_OFF) == 0, "bEnable must not move");
     CHECK(memcmp(before + MI3_ISP_IQ_OP_TYPE_OFF + 4, g_sharp + MI3_ISP_IQ_OP_TYPE_OFF + 4,
@@ -783,11 +902,11 @@ static void test_a_vector_row_reads_back(void)
     int val = 0;
 
     arm(&ctx, &st);
-    CHECK(hal_isp_get_sharpness(&ctx, &val) == RSS_OK, "get must succeed");
+    CHECK(i6c_iq_get_scalar(&ctx, IQ_SHARPNESS, &val) == RSS_OK, "get must succeed");
     CHECK(val == RSS_ISP_AUTO, "an auto module reads as auto, got %d", val);
 
-    CHECK(hal_isp_set_sharpness(&ctx, 100) == RSS_OK, "set must succeed");
-    CHECK(hal_isp_get_sharpness(&ctx, &val) == RSS_OK, "get must succeed");
+    CHECK(i6c_iq_set_scalar(&ctx, IQ_SHARPNESS, 100) == RSS_OK, "set must succeed");
+    CHECK(i6c_iq_get_scalar(&ctx, IQ_SHARPNESS, &val) == RSS_OK, "get must succeed");
     /*
      * Exactly 100, not near it. The row reports from field 3, whose baseline
      * of 60 is the furthest from both bounds of the six, and that field is the
@@ -807,20 +926,20 @@ static void test_a_vector_row_reads_back(void)
      * enOpType separates them, and only for vector rows does it have to reach
      * past IQ_AUTOMAN to do it.
      */
-    CHECK(hal_isp_set_sharpness(&ctx, RSS_ISP_AUTO) == RSS_OK, "set must succeed");
+    CHECK(i6c_iq_set_scalar(&ctx, IQ_SHARPNESS, RSS_ISP_AUTO) == RSS_OK, "set must succeed");
     CHECK(run_at(g_sharp, SHARP_RUN, 1, 0) == 91, "auto leaves the run where it was, got %u",
           run_at(g_sharp, SHARP_RUN, 1, 0));
-    CHECK(hal_isp_get_sharpness(&ctx, &val) == RSS_OK, "get must succeed");
+    CHECK(i6c_iq_get_scalar(&ctx, IQ_SHARPNESS, &val) == RSS_OK, "get must succeed");
     CHECK(val == RSS_ISP_AUTO, "a module handed back to the tuning reads as auto, got %d", val);
 
     /* Before the tuning has loaded there is nothing to ask, and the queue is a
      * better answer than the hardware's. */
     arm(&ctx, &st);
     st.isp_knobs_live = false;
-    CHECK(hal_isp_get_sharpness(&ctx, &val) == RSS_ERR_BUSY, "nothing set yet is BUSY");
-    CHECK(hal_isp_set_sharpness(&ctx, 77) == RSS_OK, "set must be queued");
+    CHECK(i6c_iq_get_scalar(&ctx, IQ_SHARPNESS, &val) == RSS_ERR_BUSY, "nothing set yet is BUSY");
+    CHECK(i6c_iq_set_scalar(&ctx, IQ_SHARPNESS, 77) == RSS_OK, "set must be queued");
     CHECK(g_sharp_sets == 0, "a queued knob must not reach MI, reached it %d times", g_sharp_sets);
-    CHECK(hal_isp_get_sharpness(&ctx, &val) == RSS_OK, "get must answer from the queue");
+    CHECK(i6c_iq_get_scalar(&ctx, IQ_SHARPNESS, &val) == RSS_OK, "get must answer from the queue");
     CHECK(val == 77, "the queued value is the answer, got %d", val);
 }
 
@@ -845,13 +964,13 @@ static void test_the_reported_field_avoids_a_baseline_on_a_bound(void)
     arm(&ctx, &st);
     seed_run(g_sharp, sizeof(g_sharp), SHARP_RUN, 1, tuned, 6, MI3_ISP_OP_TYPE_AUTO);
 
-    CHECK(hal_isp_set_sharpness(&ctx, 30) == RSS_OK, "set must succeed");
+    CHECK(i6c_iq_set_scalar(&ctx, IQ_SHARPNESS, 30) == RSS_OK, "set must succeed");
     /* min(base, 127 - base) is largest at 60, which is field 3. */
     CHECK(g_iq[IQ_SHARPNESS].report == 3,
           "must report from the field furthest from both bounds, "
           "picked %u",
           g_iq[IQ_SHARPNESS].report);
-    CHECK(hal_isp_get_sharpness(&ctx, &val) == RSS_OK, "get must succeed");
+    CHECK(i6c_iq_get_scalar(&ctx, IQ_SHARPNESS, &val) == RSS_OK, "get must succeed");
     CHECK(val == 30, "the reported field answers with the value asked for, got %d", val);
 
     /* Field 0 did move; it is only useless to read from. */
@@ -862,8 +981,8 @@ static void test_the_reported_field_avoids_a_baseline_on_a_bound(void)
     /* And 0 is distinguishable from neutral, which it was not before. */
     arm(&ctx, &st);
     seed_run(g_sharp, sizeof(g_sharp), SHARP_RUN, 1, tuned, 6, MI3_ISP_OP_TYPE_AUTO);
-    CHECK(hal_isp_set_sharpness(&ctx, 0) == RSS_OK, "set must succeed");
-    CHECK(hal_isp_get_sharpness(&ctx, &val) == RSS_OK, "get must succeed");
+    CHECK(i6c_iq_set_scalar(&ctx, IQ_SHARPNESS, 0) == RSS_OK, "set must succeed");
+    CHECK(i6c_iq_get_scalar(&ctx, IQ_SHARPNESS, &val) == RSS_OK, "get must succeed");
     CHECK(val == 0, "the floor must read as the floor, got %u", val);
 }
 
@@ -883,7 +1002,7 @@ static void test_a_refused_baseline_resets_the_reported_field(void)
 
     arm(&ctx, &st);
     seed_run(g_sharp, sizeof(g_sharp), SHARP_RUN, 1, good, 6, MI3_ISP_OP_TYPE_AUTO);
-    CHECK(hal_isp_set_sharpness(&ctx, 100) == RSS_OK, "set must succeed");
+    CHECK(i6c_iq_set_scalar(&ctx, IQ_SHARPNESS, 100) == RSS_OK, "set must succeed");
     CHECK(g_iq[IQ_SHARPNESS].report == 3, "the good run picks field 3, picked %u",
           g_iq[IQ_SHARPNESS].report);
 
@@ -891,7 +1010,7 @@ static void test_a_refused_baseline_resets_the_reported_field(void)
     seed_run(g_sharp, sizeof(g_sharp), SHARP_RUN, 1, bad, 6, MI3_ISP_OP_TYPE_MANUAL);
     g_iq[IQ_SHARPNESS].tuning_stale = true;
 
-    CHECK(hal_isp_get_sharpness(&ctx, &val) == RSS_OK, "get must succeed");
+    CHECK(i6c_iq_get_scalar(&ctx, IQ_SHARPNESS, &val) == RSS_OK, "get must succeed");
     CHECK(!g_iq[IQ_SHARPNESS].base_valid, "the bad run must be refused");
     CHECK(g_iq[IQ_SHARPNESS].report == 0, "and the reported field must go back to 0, is %u",
           g_iq[IQ_SHARPNESS].report);
@@ -918,9 +1037,9 @@ static void test_a_run_entirely_on_a_bound_reports_the_field(void)
     arm(&ctx, &st);
     seed_run(g_sharp, sizeof(g_sharp), SHARP_RUN, 1, off, 6, MI3_ISP_OP_TYPE_AUTO);
 
-    CHECK(hal_isp_set_sharpness(&ctx, 30) == RSS_OK, "set must succeed");
+    CHECK(i6c_iq_set_scalar(&ctx, IQ_SHARPNESS, 30) == RSS_OK, "set must succeed");
     CHECK(g_iq[IQ_SHARPNESS].report == 0, "with nothing to choose between, field 0");
-    CHECK(hal_isp_get_sharpness(&ctx, &val) == RSS_OK, "get must succeed");
+    CHECK(i6c_iq_get_scalar(&ctx, IQ_SHARPNESS, &val) == RSS_OK, "get must succeed");
     CHECK(val == 30, "an off module still reports its field, got %d", val);
 }
 
@@ -934,7 +1053,7 @@ static void test_a_vector_knob_queued_before_the_load_is_flushed(void)
     arm(&ctx, &st);
     st.isp_knobs_live = false;
 
-    CHECK(hal_isp_set_sharpness(&ctx, 100) == RSS_OK, "set must be queued");
+    CHECK(i6c_iq_set_scalar(&ctx, IQ_SHARPNESS, 100) == RSS_OK, "set must be queued");
     CHECK(g_sharp_sets == 0, "nothing may reach MI yet");
 
     i6c_isp_flush_knobs(&st);
@@ -961,11 +1080,12 @@ static void test_a_run_that_does_not_fit_is_refused(void)
     st.isp.lib = (void *)(uintptr_t)1;
 
     p->count = I6C_IQ_VECTOR_MAX + 1;
-    CHECK(hal_isp_set_sharpness(&ctx, 100) == RSS_ERR_INVAL, "a run longer than base[] is refused");
+    CHECK(i6c_iq_set_scalar(&ctx, IQ_SHARPNESS, 100) == RSS_ERR_INVAL,
+          "a run longer than base[] is refused");
 
     p->count = saved_count;
     p->manual_off = (uint16_t)(p->payload - 2);
-    CHECK(hal_isp_set_sharpness(&ctx, 100) == RSS_ERR_INVAL,
+    CHECK(i6c_iq_set_scalar(&ctx, IQ_SHARPNESS, 100) == RSS_ERR_INVAL,
           "a run reaching past the payload is refused");
 
     p->count = saved_count;
@@ -982,13 +1102,13 @@ static void test_a_failing_module_writes_nothing(void)
 
     arm(&ctx, &st);
     g_sharp_get_ret = -1;
-    CHECK(hal_isp_set_sharpness(&ctx, 100) == RSS_ERR_IO, "a failing read is IO");
+    CHECK(i6c_iq_set_scalar(&ctx, IQ_SHARPNESS, 100) == RSS_ERR_IO, "a failing read is IO");
     CHECK(g_sharp_sets == 0, "nothing may be written, wrote %d", g_sharp_sets);
     CHECK(!g_iq[IQ_SHARPNESS].base_valid, "and no baseline may be adopted");
 
     arm(&ctx, &st);
     g_sharp_set_ret = -1;
-    CHECK(hal_isp_set_sharpness(&ctx, 100) == RSS_ERR_IO, "a failing write is IO");
+    CHECK(i6c_iq_set_scalar(&ctx, IQ_SHARPNESS, 100) == RSS_ERR_IO, "a failing write is IO");
 }
 
 /*
@@ -1218,12 +1338,12 @@ static void test_a_vector_value_switches_its_module_on_too(void)
     arm(&ctx, &st);
     i6c_iq_write(g_sharp, MI3_ISP_IQ_ENABLE_OFF, 4, 0);
 
-    CHECK(hal_isp_set_sharpness(&ctx, 100) == RSS_OK, "the set must take");
+    CHECK(i6c_iq_set_scalar(&ctx, IQ_SHARPNESS, 100) == RSS_OK, "the set must take");
     CHECK(i6c_iq_read(g_sharp, MI3_ISP_IQ_ENABLE_OFF, 4) == 1,
           "a vector row must switch its module on, enable reads %u",
           i6c_iq_read(g_sharp, MI3_ISP_IQ_ENABLE_OFF, 4));
 
-    CHECK(hal_isp_set_sharpness(&ctx, RSS_ISP_AUTO) == RSS_OK, "auto must take");
+    CHECK(i6c_iq_set_scalar(&ctx, IQ_SHARPNESS, RSS_ISP_AUTO) == RSS_OK, "auto must take");
     CHECK(i6c_iq_read(g_sharp, MI3_ISP_IQ_ENABLE_OFF, 4) == 0, "and hand the switch back");
 }
 
@@ -1401,14 +1521,13 @@ static void test_sinter_is_not_published(void)
           "sinter must not publish caps");
 
     /*
-     * Sharpness joined it. The row still works and the tests below still drive
-     * it directly, but the knob is withdrawn: leaving auto costs a manual block
-     * whose EdgeGain is 8 against the curve's 40, and no value of the six the
-     * run reaches makes that back. Measured 4790 grad in auto against 1794 at
-     * sharpness 127 on an SSC377QE.
+     * Sharpness is published again, as a curve knob that never leaves auto;
+     * the manual-block vector row the tests below drive directly is no longer
+     * what the op reaches.
      */
-    CHECK(hal_isp_get_knob_caps(c, "sharpness", &caps) == RSS_ERR_NOTSUP,
-          "sharpness must not publish caps");
+    CHECK(hal_isp_get_knob_caps(c, "sharpness", &caps) == RSS_OK && caps.max == 100 &&
+              caps.neutral == 50 && caps.has_auto,
+          "sharpness publishes 0..100 about 50 with auto");
 
     /* The knobs that remain still do, so the lookup itself is not just broken. */
     CHECK(hal_isp_get_knob_caps(c, "defog_strength", &caps) == RSS_OK,
@@ -2053,53 +2172,139 @@ static void test_an_empty_transform_is_refused(void)
     CHECK(!caps.enabled, "but report the knob unavailable");
 }
 
+/* A context with the ISP live and the tuning's ColorTransEX preset on. */
+static void *arm_preset(rss_hal_ctx_t *ctx, infinity6c_state_t *st)
+{
+    reset(st);
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->platform = st;
+    st->isp_knobs_live = true;
+    i6c_iq_write(g_ctex, MI3_ISP_IQ_ENABLE_OFF, 4, 1);
+    i6c_iq_write(g_ctex, MI3_ISP_CT_EX_MODE_OFF, 1, 1);
+    return ctx;
+}
+
 /*
- * The preset selector taking the matrix out of the path is reported.
- *
- * ColorTransEX chooses a fixed conversion, so with it enabled every write below
- * is correct, reads back as asked for, and changes nothing on screen. There is
- * nothing in the picture to tell that apart from a knob that works, which is
- * what makes it worth a line in the log rather than silence.
+ * With the preset on, the three knobs move the vendor's own modules, and the
+ * matrix the preset bypasses is not written at all.
  */
-static void test_the_preset_override_is_reported(void)
+static void test_the_preset_sends_the_knobs_to_the_vendor_curves(void)
 {
     rss_hal_ctx_t ctx;
     infinity6c_state_t st;
-    void *c = &ctx;
+    void *c = arm_preset(&ctx, &st);
+    unsigned int i;
 
-    reset(&st);
-    memset(&ctx, 0, sizeof(ctx));
-    ctx.platform = &st;
-    st.isp_knobs_live = true;
-    i6c_iq_write(g_ctex, MI3_ISP_IQ_ENABLE_OFF, 4, 1);
-    i6c_iq_write(g_ctex, MI3_ISP_CT_EX_MODE_OFF, 1, 2);
     log_reset();
+    CHECK(hal_isp_set_saturation(c, 75) == RSS_OK, "the write goes in");
+    CHECK(strstr(g_log, "overrides the custom matrix") != NULL, "and the preset is said once");
+    CHECK(g_ctrans_sets == 0, "the bypassed matrix is not written, got %d sets", g_ctrans_sets);
+    CHECK(i6c_iq_read(g_ctex, MI3_ISP_IQ_ENABLE_OFF, 4) == 1, "and the preset is left on");
 
-    CHECK(hal_isp_set_saturation(c, 80) == RSS_OK, "the write still goes in");
-    CHECK(strstr(g_log, "overrides the custom matrix") != NULL,
-          "but the override has to be said, since the picture will not say it");
-    CHECK(i6c_iq_read(g_ctex, MI3_ISP_IQ_ENABLE_OFF, 4) == 1,
-          "and it is reported, not corrected -- the conversion is the tuning's choice");
+    for (i = 0; i < 16; i++) {
+        uint32_t want = (g_sat_curve[i] * 75 + 25) / 50;
+
+        CHECK(allstr_at(g_sat, i) == want, "saturation entry %u scales %u -> %u, got %u", i,
+              g_sat_curve[i], want, allstr_at(g_sat, i));
+        CHECK(i6c_iq_read(g_sat,
+                          MI3_ISP_SATURATION_AUTO_OFF + i * MI3_ISP_SATURATION_ENTRY_SIZE + 1,
+                          1) == 3,
+              "and its neighbour does not move");
+    }
+    CHECK(i6c_iq_read(g_sat, MI3_ISP_IQ_OP_TYPE_OFF, 4) == MI3_ISP_OP_TYPE_AUTO,
+          "the module stays in auto");
+    for (i = 0; i < 16; i++)
+        CHECK(level_at(g_bri, i) == g_bri_curve[i], "an untouched brightness keeps its curve");
 
     {
         static const char *const knobs[] = {"brightness", "contrast", "saturation"};
         rss_isp_knob_t caps;
-        size_t i;
+        size_t k;
 
-        for (i = 0; i < sizeof(knobs) / sizeof(knobs[0]); i++) {
+        for (k = 0; k < sizeof(knobs) / sizeof(knobs[0]); k++) {
             memset(&caps, 0, sizeof(caps));
-            CHECK(hal_isp_get_knob_caps(c, knobs[i], &caps) == RSS_OK, "the caps still answer");
-            CHECK(caps.overridden, "and say the tuning overrides the knob");
-            CHECK(caps.min == 0 && caps.max == I6C_CT_KNOB_MAX,
-                  "with the range it would have, for a client to draw greyed out");
+            CHECK(hal_isp_get_knob_caps(c, knobs[k], &caps) == RSS_OK, "the caps answer");
+            CHECK(!caps.overridden && caps.enabled, "%s works under the preset", knobs[k]);
         }
     }
 }
 
-/*
- * The other half: a tuning that leaves the preset off does not override the
- * three knobs, and one that turns it on does.
- */
+/* Brightness and contrast add the knob's distance from 50 to each level. */
+static void test_a_level_curve_moves_by_the_knob_and_comes_back(void)
+{
+    rss_hal_ctx_t ctx;
+    infinity6c_state_t st;
+    void *c = arm_preset(&ctx, &st);
+    unsigned int i;
+    int v = 0;
+
+    CHECK(hal_isp_set_brightness(c, 80) == RSS_OK, "brightness 80");
+    for (i = 0; i < 16; i++)
+        CHECK(level_at(g_bri, i) == g_bri_curve[i] + 30u, "entry %u is %u + 30, got %u", i,
+              g_bri_curve[i], level_at(g_bri, i));
+    CHECK(i6c_iq_read(g_bri, MI3_ISP_LEVEL_AUTO_OFF + 16 * 4, 4) == 39,
+          "the manual level is not touched");
+
+    CHECK(hal_isp_set_brightness(c, 0) == RSS_OK, "brightness 0");
+    CHECK(level_at(g_bri, 0) == 2 && level_at(g_bri, 15) == 0,
+          "52 - 50 and 50 - 50, floored at 0, got %u %u", level_at(g_bri, 0), level_at(g_bri, 15));
+    CHECK(hal_isp_set_brightness(c, 100) == RSS_OK, "brightness 100");
+    CHECK(level_at(g_bri, 0) == 100 && level_at(g_bri, 15) == 100, "capped at the field's 100");
+
+    CHECK(hal_isp_set_contrast(c, 20) == RSS_OK, "contrast 20");
+    CHECK(level_at(g_con, 7) == 20, "contrast's flat 50 goes to 20, got %u", level_at(g_con, 7));
+
+    CHECK(hal_isp_set_brightness(c, RSS_ISP_AUTO) == RSS_OK, "auto");
+    for (i = 0; i < 16; i++)
+        CHECK(level_at(g_bri, i) == g_bri_curve[i], "auto puts entry %u back", i);
+    CHECK(hal_isp_get_brightness(c, &v) == RSS_OK && v == RSS_ISP_AUTO, "and reads back auto");
+    CHECK(hal_isp_get_contrast(c, &v) == RSS_OK && v == 20, "contrast reads back its value");
+}
+
+/* A tuning load puts the tuner's entries back and the knob is composed again. */
+static void test_a_curve_knob_survives_a_tuning_reload(void)
+{
+    rss_hal_ctx_t ctx;
+    infinity6c_state_t st;
+    void *c = arm_preset(&ctx, &st);
+
+    st.isp_knobs_live = false;
+    CHECK(hal_isp_set_saturation(c, 25) == RSS_OK, "queued before the load");
+    CHECK(allstr_at(g_sat, 0) == 42, "nothing written before the load");
+
+    i6c_isp_flush_knobs(&st);
+    CHECK(allstr_at(g_sat, 0) == 21 && allstr_at(g_sat, 15) == 14, "the flush halves the curve");
+
+    /* The reload: the tuning's bytes back, then the flush again. */
+    reset_vendor_rows();
+    g_ct.val[CT_SATURATION] = 25;
+    i6c_isp_flush_knobs(&st);
+    CHECK(allstr_at(g_sat, 0) == 21, "halved again over the reloaded curve, got %u",
+          allstr_at(g_sat, 0));
+}
+
+/* No vendor module to reach: the preset still overrides the knobs, and says so. */
+static void test_without_the_vendor_modules_the_preset_overrides(void)
+{
+    rss_hal_ctx_t ctx;
+    infinity6c_state_t st;
+    rss_isp_knob_t caps;
+    void *c = arm_preset(&ctx, &st);
+
+    g_iq[IQ_CONTRAST_MOD].fn_get = NULL;
+    g_iq[IQ_CONTRAST_MOD].fn_set = NULL;
+    CHECK(hal_isp_set_contrast(c, 60) != RSS_OK, "contrast's own set fails");
+    memset(&caps, 0, sizeof(caps));
+    CHECK(hal_isp_get_knob_caps(c, "contrast", &caps) == RSS_OK && caps.overridden,
+          "contrast is overridden when its module cannot be reached");
+    CHECK(hal_isp_set_brightness(c, 80) == RSS_OK, "brightness is not failed by contrast's module");
+    memset(&caps, 0, sizeof(caps));
+    CHECK(hal_isp_get_knob_caps(c, "brightness", &caps) == RSS_OK && !caps.overridden &&
+              caps.enabled,
+          "brightness, whose module is there, is not");
+}
+
+/* The other half: with the preset off the matrix carries the knobs, as before. */
 static void test_without_the_preset_the_knobs_are_not_overridden(void)
 {
     rss_hal_ctx_t ctx;
@@ -2113,18 +2318,236 @@ static void test_without_the_preset_the_knobs_are_not_overridden(void)
     st.isp_knobs_live = true;
 
     CHECK(hal_isp_set_saturation(c, 80) == RSS_OK, "a write with the preset off");
+    CHECK(g_ctrans_sets > 0, "goes into the matrix");
+    CHECK(allstr_at(g_sat, 0) == 42, "and leaves the vendor curve alone");
     memset(&caps, 0, sizeof(caps));
     CHECK(hal_isp_get_knob_caps(c, "saturation", &caps) == RSS_OK, "saturation has caps");
     CHECK(!caps.overridden, "and nothing overrides the knob");
+}
+
+/* Sharpness scales the six pre-gains of every gain entry and stays in auto. */
+static void test_sharpness_scales_the_auto_pre_gains(void)
+{
+    rss_hal_ctx_t ctx;
+    infinity6c_state_t st;
+    void *c = arm_preset(&ctx, &st);
+    static const uint8_t pre[6] = {30, 40, 50, 15, 15, 10};
+    unsigned int e, f;
+    int v = 0;
+
+    for (e = 0; e < 16; e++) {
+        unsigned int o = MI3_ISP_SHARPNESS_AUTO_OFF + e * MI3_ISP_SHARPNESS_ENTRY_SIZE;
+
+        for (f = 0; f < 6; f++)
+            g_sharp[o + f] = (uint8_t)(e == 15 && f < 3 ? 0 : pre[f]);
+        g_sharp[o + 6] = 7; /* UDPreCor[0]: must not move */
+    }
+    i6c_iq_write(g_sharp, MI3_ISP_IQ_ENABLE_OFF, 4, 1);
+    g_sharp[MI3_ISP_SHARPNESS_MANUAL_OFF] = 99;
+
+    CHECK(hal_isp_set_sharpness(c, 100) == RSS_OK, "sharpness 100");
+    CHECK(g_sharp[MI3_ISP_SHARPNESS_AUTO_OFF + 2] == 100, "50 doubles to 100, got %u",
+          g_sharp[MI3_ISP_SHARPNESS_AUTO_OFF + 2]);
+    CHECK(g_sharp[MI3_ISP_SHARPNESS_AUTO_OFF + 15 * MI3_ISP_SHARPNESS_ENTRY_SIZE] == 0,
+          "a band the tuner turned off at high gain stays off");
+    CHECK(g_sharp[MI3_ISP_SHARPNESS_AUTO_OFF + 6] == 7, "coring is the tuner's");
+    CHECK(g_sharp[MI3_ISP_SHARPNESS_MANUAL_OFF] == 99, "the manual block is not touched");
+    CHECK(i6c_iq_read(g_sharp, MI3_ISP_IQ_OP_TYPE_OFF, 4) == MI3_ISP_OP_TYPE_AUTO,
+          "and the module stays in auto");
+
+    CHECK(hal_isp_set_sharpness(c, 0) == RSS_OK, "sharpness 0");
+    CHECK(g_sharp[MI3_ISP_SHARPNESS_AUTO_OFF + 1] == 0, "0 is no pre-gain");
+    CHECK(hal_isp_set_sharpness(c, 101) == RSS_ERR_INVAL, "past 100 is refused");
+    CHECK(hal_isp_set_sharpness(c, RSS_ISP_AUTO) == RSS_OK, "auto");
+    CHECK(g_sharp[MI3_ISP_SHARPNESS_AUTO_OFF + 1] == 40, "auto puts the tuning back");
+    CHECK(hal_isp_get_sharpness(c, &v) == RSS_OK && v == RSS_ISP_AUTO, "and reads auto");
+}
+
+/* A sharpness set that lands while the first-frame flush is reading the module wins. */
+static void *g_race_ctx;
+static void race_set_sharpness_80(void)
+{
+    CHECK(hal_isp_set_sharpness(g_race_ctx, 80) == RSS_OK, "the racing set");
+}
+
+static void test_a_set_during_the_flush_is_not_lost(void)
+{
+    rss_hal_ctx_t ctx;
+    infinity6c_state_t st;
+    unsigned int e;
+    int v = 0;
 
     reset(&st);
     memset(&ctx, 0, sizeof(ctx));
     ctx.platform = &st;
-    st.isp_knobs_live = true;
-    i6c_iq_write(g_ctex, MI3_ISP_IQ_ENABLE_OFF, 4, 1);
-    CHECK(hal_isp_set_contrast(c, 60) == RSS_OK, "a write with the preset on");
-    CHECK(hal_isp_get_knob_caps(c, "contrast", &caps) == RSS_OK && caps.overridden,
-          "contrast is overridden");
+    for (e = 0; e < 16; e++)
+        g_sharp[MI3_ISP_SHARPNESS_AUTO_OFF + e * MI3_ISP_SHARPNESS_ENTRY_SIZE + 1] = 40;
+    i6c_iq_write(g_sharp, MI3_ISP_IQ_ENABLE_OFF, 4, 1);
+    CHECK(hal_isp_set_sharpness(&ctx, 25) == RSS_OK, "25 held before the first frame");
+    g_race_ctx = &ctx;
+    g_sharp_get_hook = race_set_sharpness_80;
+    i6c_isp_flush_knobs(&st);
+    g_sharp_get_hook = NULL;
+    CHECK(hal_isp_get_sharpness(&ctx, &v) == RSS_OK && v == 80, "the getter says 80");
+    CHECK(g_sharp[MI3_ISP_SHARPNESS_AUTO_OFF + 1] == 64,
+          "and the module holds 80's value (40 -> 64), got %u",
+          g_sharp[MI3_ISP_SHARPNESS_AUTO_OFF + 1]);
+}
+
+/* Sharpness caps: a module that cannot be read is not enabled; one shipped in manual is
+ * overridden. */
+static void test_sharpness_caps_follow_the_module(void)
+{
+    rss_hal_ctx_t ctx;
+    infinity6c_state_t st;
+    rss_isp_knob_t caps;
+    void *c = arm_preset(&ctx, &st);
+
+    g_sharp_get_ret = -1;
+    CHECK(hal_isp_set_sharpness(c, 60) != RSS_OK, "the set fails");
+    memset(&caps, 0, sizeof(caps));
+    CHECK(hal_isp_get_knob_caps(c, "sharpness", &caps) == RSS_OK && !caps.enabled,
+          "and the caps say not enabled");
+    g_sharp_get_ret = 0;
+
+    reset(&st);
+    c = arm_preset(&ctx, &st);
+    i6c_iq_write(g_sharp, MI3_ISP_IQ_OP_TYPE_OFF, 4, 1);
+    (void)hal_isp_set_sharpness(c, 60);
+    memset(&caps, 0, sizeof(caps));
+    CHECK(hal_isp_get_knob_caps(c, "sharpness", &caps) == RSS_OK && caps.overridden,
+          "a module the tuning ships in manual is overridden");
+}
+
+/* White-balance auto hands back the tuning's own mode, colour-temperature manual included. */
+static void test_white_balance_auto_restores_the_tuning_mode(void)
+{
+    rss_hal_ctx_t ctx;
+    infinity6c_state_t st;
+    rss_wb_config_t wb = {RSS_WB_MANUAL, 2048, 1024, 1024};
+    void *c = arm_preset(&ctx, &st);
+
+    i6c_iq_write(g_awb, MI3_ISP_AWB_ATTR_MODE_OFF, 4, 2);
+    CHECK(hal_isp_set_wb(c, &wb) == RSS_OK, "manual");
+    CHECK(i6c_iq_read(g_awb, MI3_ISP_AWB_ATTR_MODE_OFF, 4) == 1, "mode manual");
+    wb.mode = RSS_WB_AUTO;
+    CHECK(hal_isp_set_wb(c, &wb) == RSS_OK, "auto");
+    CHECK(i6c_iq_read(g_awb, MI3_ISP_AWB_ATTR_MODE_OFF, 4) == 2,
+          "auto gives the tuning's colour-temperature mode back");
+}
+
+/* Highlight and backlight compensation compose one strategy block. */
+static void test_the_exposure_strategy_composes_both_offsets(void)
+{
+    rss_hal_ctx_t ctx;
+    infinity6c_state_t st;
+    uint8_t tuned[MI3_ISP_AE_STRATEGY_EX_SIZE];
+    rss_isp_knob_t caps;
+    void *c = arm_preset(&ctx, &st);
+    unsigned int i;
+    int v = -1;
+
+    memcpy(tuned, g_strx, sizeof(tuned));
+    CHECK(hal_isp_set_highlight_depress(c, 100) == RSS_OK, "highlight 100");
+    CHECK(i6c_iq_read(g_strx, MI3_ISP_AE_STRATEGY_EX_ENABLE_OFF, 4) == 1, "the strategy is on");
+    CHECK(i6c_iq_read(g_strx, MI3_ISP_AE_STRATEGY_EX_PRIORITY_OFF, 4) == 0, "bright tone");
+    for (i = 0; i < 16; i++)
+        CHECK(i6c_iq_read(g_strx, MI3_ISP_AE_STRATEGY_EX_BT_OFFSET_DOWN_OFF + 4 * i, 4) == 100,
+              "offset down %u is 100", i);
+    CHECK(i6c_iq_read(g_strx, MI3_ISP_AE_STRATEGY_EX_BT_THDY_OFF, 4) == 140,
+          "the tuning's own threshold");
+    CHECK(i6c_iq_read(g_strx, MI3_ISP_AE_STRATEGY_EX_DT_NUM_OFF, 2) == 16 &&
+              i6c_iq_read(g_strx, MI3_ISP_AE_STRATEGY_EX_DT_THDY_OFF, 4) == 5,
+          "and the dark-tone set is left alone");
+
+    CHECK(hal_isp_set_backlight_comp(c, 150) == RSS_OK, "backlight 150");
+    CHECK(i6c_iq_read(g_strx, MI3_ISP_AE_STRATEGY_EX_PRIORITY_OFF, 4) == 2, "both: HDR auto");
+    CHECK(i6c_iq_read(g_strx, MI3_ISP_AE_STRATEGY_EX_DT_NUM_OFF, 2) == 1 &&
+              i6c_iq_read(g_strx, MI3_ISP_AE_STRATEGY_EX_DT_OFFSET_UP_OFF, 4) == 150,
+          "a one-point dark-tone set with offset up 150");
+
+    CHECK(hal_isp_set_highlight_depress(c, 0) == RSS_OK, "highlight off");
+    CHECK(i6c_iq_read(g_strx, MI3_ISP_AE_STRATEGY_EX_PRIORITY_OFF, 4) == 1, "dark tone alone");
+    CHECK(i6c_iq_read(g_strx, MI3_ISP_AE_STRATEGY_EX_BT_OFFSET_DOWN_OFF, 4) == 0,
+          "the bright-tone offset is the tuning's again");
+
+    CHECK(hal_isp_set_backlight_comp(c, 0) == RSS_OK, "backlight off");
+    CHECK(memcmp(g_strx, tuned, sizeof(tuned)) == 0,
+          "both off is the tuning's block, byte for byte");
+    CHECK(hal_isp_get_backlight_comp(c, &v) == RSS_OK && v == 0, "reads back 0");
+    CHECK(hal_isp_set_highlight_depress(c, 256) == RSS_ERR_INVAL, "past 255 is refused");
+    CHECK(hal_isp_get_knob_caps(c, "highlight_depress", &caps) == RSS_OK && caps.max == 255 &&
+              caps.neutral == 0,
+          "highlight publishes 0..255 about 0");
+}
+
+/*
+ * The tuning's dark-tone set is a placeholder an offset cannot move, so
+ * backlight brings one point of its own, in target mode, and 0 gives the
+ * tuning's set back.
+ */
+static void test_backlight_replaces_the_placeholder_dark_tone_set(void)
+{
+    rss_hal_ctx_t ctx;
+    infinity6c_state_t st;
+    uint8_t tuned[MI3_ISP_AE_STRATEGY_EX_SIZE];
+    void *c = arm_preset(&ctx, &st);
+
+    i6c_iq_write(g_strx, MI3_ISP_AE_STRATEGY_EX_MODE_OFF, 4, 0);
+    memcpy(tuned, g_strx, sizeof(tuned));
+    CHECK(hal_isp_set_backlight_comp(c, 120) == RSS_OK, "backlight 120");
+    CHECK(i6c_iq_read(g_strx, MI3_ISP_AE_STRATEGY_EX_DT_NUM_OFF, 2) == 1, "one point of ours");
+    CHECK(i6c_iq_read(g_strx, MI3_ISP_AE_STRATEGY_EX_DT_THDY_OFF, 4) == 40 &&
+              i6c_iq_read(g_strx, MI3_ISP_AE_STRATEGY_EX_DT_PERCENT_OFF, 4) == 300 &&
+              i6c_iq_read(g_strx, MI3_ISP_AE_STRATEGY_EX_DT_TARGET_OFF, 4) == 800,
+          "under Y 40 on 30 %%, toward Y 80");
+    CHECK(i6c_iq_read(g_strx, MI3_ISP_AE_STRATEGY_EX_DT_OFFSET_UP_OFF, 4) == 120, "offset up 120");
+    CHECK(i6c_iq_read(g_strx, MI3_ISP_AE_STRATEGY_EX_MODE_OFF, 4) == 1, "in target mode");
+    CHECK(hal_isp_set_backlight_comp(c, 0) == RSS_OK, "backlight off");
+    CHECK(memcmp(g_strx, tuned, sizeof(tuned)) == 0, "the tuning's set and mode come back");
+}
+
+/* Nothing of the strategy's is written until a knob asks for it. */
+static void test_an_untouched_strategy_is_not_written(void)
+{
+    infinity6c_state_t st;
+
+    reset(&st);
+    i6c_isp_flush_knobs(&st);
+    CHECK(g_strx_sets == 0, "the flush only reads it, got %d sets", g_strx_sets);
+}
+
+/* White balance: manual gains in MI's units, auto back, presets refused. */
+static void test_white_balance_manual_and_auto(void)
+{
+    rss_hal_ctx_t ctx;
+    infinity6c_state_t st;
+    void *c = arm_preset(&ctx, &st);
+    rss_wb_config_t wb = {RSS_WB_MANUAL, 2048, 0, 1100};
+    rss_wb_config_t got;
+
+    CHECK(hal_isp_set_wb(c, &wb) == RSS_OK, "manual");
+    CHECK(i6c_iq_read(g_awb, MI3_ISP_AWB_ATTR_MODE_OFF, 4) == 1, "mode manual");
+    CHECK(i6c_iq_read(g_awb, MI3_ISP_AWB_ATTR_RGAIN_OFF, 2) == 2048 &&
+              i6c_iq_read(g_awb, MI3_ISP_AWB_ATTR_GRGAIN_OFF, 2) == 1024 &&
+              i6c_iq_read(g_awb, MI3_ISP_AWB_ATTR_BGAIN_OFF, 2) == 1100,
+          "R and B set, a 0 green keeps the green");
+    memset(&got, 0, sizeof(got));
+    CHECK(hal_isp_get_wb(c, &got) == RSS_OK && got.mode == RSS_WB_MANUAL && got.r_gain == 2048,
+          "reads back manual with its gains");
+
+    wb.mode = RSS_WB_DAYLIGHT;
+    CHECK(hal_isp_set_wb(c, &wb) == RSS_ERR_NOTSUP, "a preset is not offered");
+    wb.mode = RSS_WB_MANUAL;
+    wb.r_gain = 8192;
+    CHECK(hal_isp_set_wb(c, &wb) == RSS_ERR_INVAL,
+          "8192, which the library drops whole, is refused");
+    wb.r_gain = 8191;
+    CHECK(hal_isp_set_wb(c, &wb) == RSS_OK, "8191 is taken");
+
+    wb.mode = RSS_WB_AUTO;
+    CHECK(hal_isp_set_wb(c, &wb) == RSS_OK, "auto");
+    CHECK(i6c_iq_read(g_awb, MI3_ISP_AWB_ATTR_MODE_OFF, 4) == 0, "mode auto");
 }
 
 /*
@@ -2256,8 +2679,19 @@ int main(void)
     test_a_tuning_load_relearns_the_transform();
     test_a_composed_knob_queued_before_the_load_is_flushed();
     test_an_empty_transform_is_refused();
-    test_the_preset_override_is_reported();
+    test_the_preset_sends_the_knobs_to_the_vendor_curves();
+    test_a_level_curve_moves_by_the_knob_and_comes_back();
+    test_a_curve_knob_survives_a_tuning_reload();
+    test_without_the_vendor_modules_the_preset_overrides();
     test_without_the_preset_the_knobs_are_not_overridden();
+    test_sharpness_scales_the_auto_pre_gains();
+    test_a_set_during_the_flush_is_not_lost();
+    test_sharpness_caps_follow_the_module();
+    test_white_balance_auto_restores_the_tuning_mode();
+    test_the_exposure_strategy_composes_both_offsets();
+    test_backlight_replaces_the_placeholder_dark_tone_set();
+    test_an_untouched_strategy_is_not_written();
+    test_white_balance_manual_and_auto();
     test_saturation_is_published_with_the_other_two();
 
     if (failures) {

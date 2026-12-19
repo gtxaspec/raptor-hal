@@ -48,6 +48,9 @@ const rss_hal_caps_t i6c_hal_caps = {
      */
     .has_temper = true,
     .has_ae_comp = true,
+    /* Both through the AE's extended exposure strategy. */
+    .has_highlight_depress = true,
+    .has_backlight_comp = true,
     .max_sensors = 1,
 
     /* Limits: both counts are the scaler's four output ports. */

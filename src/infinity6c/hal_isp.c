@@ -48,7 +48,7 @@
 #include "infinity6c_state.h"
 
 /*
- * Every MI_ISP_IQ_* and MI_ISP_AE_* get/set wrapper has this one shape: device,
+ * Every MI_ISP_IQ_*, MI_ISP_AE_* and MI_ISP_AWB_* get/set wrapper has this one shape: device,
  * channel, and a pointer to the module's payload. The table below resolves them
  * by name through i6c_mi_sym.
  */
@@ -64,6 +64,8 @@ typedef int (*i6c_isp_cmd_fn)(uint32_t device, uint32_t channel, void *payload);
  * the eight scalar rows and a large one only where it is needed -- means two
  * copies of the apply and the fetch, which is a worse thing to own than one and
  * a half pages of stack in a call that runs a handful of times per pipeline.
+ * Under the ColorTransEX preset two are live at once (the colour transform's
+ * and a curve's), about three pages.
  */
 #define I6C_IQ_PAYLOAD_MAX MI3_ISP_SHARPNESS_SIZE
 
@@ -375,6 +377,11 @@ enum {
     IQ_COLORTRANS_EX,
     AE_EVCOMP,
     AE_FLICKER,
+    IQ_BRIGHTNESS_MOD,
+    IQ_CONTRAST_MOD,
+    IQ_SATURATION_MOD,
+    AE_STRATEGY_EX,
+    AWB_ATTR,
     IQ_PARAM_COUNT
 };
 
@@ -405,13 +412,14 @@ enum {
  * is the fallback for a board with no tuning file, and it is the midpoint of
  * the field because nothing better is knowable without one.
  *
- * NO BRIGHTNESS, CONTRAST OR SATURATION ROWS HERE
+ * BRIGHTNESS, CONTRAST AND SATURATION
  *
- * All three are published knobs and none of them is an MI_ISP_IQ module any
- * more. They are composed into the colour transform instead -- see THE COLOUR
- * TRANSFORM below for why, and for what the rows used to cost. The MI modules
- * are still running; what is gone is anything of raptor's writing to them, so
- * their per-gain curves are the tuning's business from end to end.
+ * None of the three is a scalar or vector row. They are composed into the
+ * colour transform -- see THE COLOUR TRANSFORM below for why, and for what the
+ * rows used to cost -- except on a tuning whose ColorTransEX preset takes the
+ * transform out of the path. There they move the MI modules of the same names
+ * as curve knobs (THE VENDOR CURVES), through the IQ_*_MOD rows, which exist
+ * only to hold those modules' symbols and payloads.
  *
  * Single-instance: the resolved symbols and the
  * pending queue belong to one HAL context, which is what rvd creates. Cleared by
@@ -430,11 +438,13 @@ static i6c_iq_param_t g_iq[IQ_PARAM_COUNT] = {
      *
      * 63 is the no-tuning fallback and is a midpoint, not a measurement.
      *
-     * The row is kept and the op is not published -- hal_common.c leaves both
-     * pointers NULL. Scaling the run turned out not to be enough, because
-     * reaching it costs enOpType and the manual block that swaps in is a much
-     * weaker sharpener in fields this run does not reach. Measured numbers and
-     * the shape that would fix it are above hal_isp_set_sharpness.
+     * The knob does not go through this row. Scaling the manual run was not
+     * enough, because reaching it costs enOpType and the manual block that
+     * swaps in is a much weaker sharpener in fields this run does not reach;
+     * the published op scales the same six gains in each auto entry instead
+     * (CURVE_SHARPNESS, above hal_isp_set_sharpness, which has the numbers).
+     * The row stays for the vector path's own tests and as the module's
+     * symbols.
      */
     [IQ_SHARPNESS] = {"sharpness", "MI_ISP_IQ_GetSharpness", "MI_ISP_IQ_SetSharpness",
                       MI3_ISP_SHARPNESS_SIZE,
@@ -551,6 +561,29 @@ static i6c_iq_param_t g_iq[IQ_PARAM_COUNT] = {
     [AE_FLICKER] = {"antiflicker", "MI_ISP_AE_GetFlicker", "MI_ISP_AE_SetFlicker",
                     MI3_ISP_AE_FLICKER_SIZE, 0, 4, 1, 4, IQ_FLAT, 3, 0, 0, false, NULL, NULL, 0,
                     false, false, false},
+    /*
+     * The vendor's own Brightness, Contrast and Saturation modules, and the AE
+     * strategy and white-balance blocks. Like the colour transform's rows these
+     * are never knobs of their own: they hold the symbols and the payload length
+     * for the curve writers below (THE VENDOR CURVES), the strategy composer and
+     * the white balance, which address their fields by offset.
+     */
+    [IQ_BRIGHTNESS_MOD] = {"brightness module", "MI_ISP_IQ_GetBrightness",
+                           "MI_ISP_IQ_SetBrightness", MI3_ISP_LEVEL_SIZE, MI3_ISP_IQ_ENABLE_OFF, 4,
+                           1, 4, IQ_BOOL, 1, 0, 0, false, NULL, NULL, 0, false, false, false},
+    [IQ_CONTRAST_MOD] = {"contrast module", "MI_ISP_IQ_GetContrast", "MI_ISP_IQ_SetContrast",
+                         MI3_ISP_LEVEL_SIZE, MI3_ISP_IQ_ENABLE_OFF, 4, 1, 4, IQ_BOOL, 1, 0, 0,
+                         false, NULL, NULL, 0, false, false, false},
+    [IQ_SATURATION_MOD] = {"saturation module", "MI_ISP_IQ_GetSaturation",
+                           "MI_ISP_IQ_SetSaturation", MI3_ISP_SATURATION_SIZE,
+                           MI3_ISP_IQ_ENABLE_OFF, 4, 1, 4, IQ_BOOL, 1, 0, 0, false, NULL, NULL, 0,
+                           false, false, false},
+    [AE_STRATEGY_EX] = {"ae strategy", "MI_ISP_AE_GetStrategyEx", "MI_ISP_AE_SetStrategyEx",
+                        MI3_ISP_AE_STRATEGY_EX_SIZE, 0, 4, 1, 4, IQ_FLAT, 1, 0, 0, false, NULL,
+                        NULL, 0, false, false, false},
+    [AWB_ATTR] = {"white balance", "MI_ISP_AWB_GetAttr", "MI_ISP_AWB_SetAttr",
+                  MI3_ISP_AWB_ATTR_SIZE, 0, 4, 1, 4, IQ_FLAT, 1, 0, 0, false, NULL, NULL, 0, false,
+                  false, false},
 };
 
 /* memcpy rather than a cast: the payload is a byte buffer and these offsets
@@ -1348,6 +1381,301 @@ static int i6c_iq_get_raw(void *ctx, int idx, uint32_t *raw)
 }
 
 /* ================================================================
+ * THE VENDOR CURVES
+ * ================================================================ */
+
+/*
+ * A knob that moves a module's own per-gain curve and never leaves auto.
+ *
+ * Brightness, contrast, saturation and sharpness are all auto/manual modules
+ * whose sixteen stAuto entries the tuner filled with a curve: saturation pulled
+ * back as gain climbs, sharpening thinned at the highest gains. Manual mode
+ * replaces that curve with one value for every gain, which is what the vendor's
+ * own application does and what this file declined to do. What a curve knob does
+ * instead is move every entry about the tuner's own value for it, so the shape
+ * survives and only its level changes -- the IQ_NR3D idea, generalised from one
+ * value written everywhere to one change applied to each.
+ *
+ * Two ways to move an entry, because the fields are two kinds of number:
+ *
+ *   I6C_CURVE_ADD  a level on a scale with its neutral in the middle, as
+ *                  brightness and contrast are (0..100, 50 at rest): the knob's
+ *                  distance from its own neutral is added to each entry.
+ *   I6C_CURVE_MUL  a strength whose floor is "none", as saturation and the
+ *                  sharpening gains are: each entry is scaled by knob/neutral,
+ *                  so 0 is none at every gain and the neutral is the tuning.
+ *
+ * The knob speaks raptor's 0..100 about 50 for all four, the units the colour
+ * transform already published for three of them, so a client sees the same
+ * range whichever mechanism carries it.
+ *
+ * Measured on an MC-A85 module (GC8613 tuning, 2026-12-18), writing the
+ * sixteen entries by hand, mean luma / luma spread / mean chroma of a still scene:
+ *
+ *   brightness level 50 -> 80 -> 20     luma 110 -> 150 -> 92
+ *   contrast level 50 -> 80 -> 20       spread 61.9 -> 64.8 -> 59.3
+ *   saturation x1 -> x1.5 -> x0.5 -> x0 chroma 13.4 -> 20.0 -> 6.4 -> 0.0, luma flat
+ */
+typedef enum { I6C_CURVE_ADD, I6C_CURVE_MUL } i6c_curve_op_t;
+
+#define I6C_CURVE_KNOB_MAX 100
+#define I6C_CURVE_KNOB_UNITY 50
+#define I6C_CURVE_ENTRIES 16
+#define I6C_CURVE_FIELDS_MAX 6
+
+typedef struct {
+    const char *name;
+    int row;         /* the g_iq row that holds the symbols and the payload length */
+    uint16_t off;    /* the first field of entry 0 */
+    uint16_t stride; /* one auto entry */
+    uint8_t width;   /* 1 or 4 bytes */
+    uint8_t fields;  /* adjacent fields per entry that the knob moves together */
+    int32_t max;     /* the field's maximum; every field here floors at 0 */
+    uint8_t op;      /* i6c_curve_op_t */
+    /*
+     * MUL only: hold the shape at the ceiling by capping the gain, rather than
+     * clamping each entry. A colour curve tilts if one entry clamps before the
+     * rest; a sharpening run tuned to the field's maximum would leave the knob
+     * nothing above neutral if the gain were capped, so it clamps per field.
+     */
+    bool cap_gain;
+
+    /*
+     * The tuning's own entries, read at the first fetch after each load: fresh
+     * is cleared by the load (i6c_curves_stale) and set by the read.
+     */
+    bool fresh;
+    bool base_valid;
+    bool tuned_on;
+    bool tuned_manual; /* the tuning ships the module in manual: the entries are not read */
+    uint16_t base[I6C_CURVE_ENTRIES * I6C_CURVE_FIELDS_MAX];
+
+    /* Whether the entries now hold a value of ours rather than the tuning's. */
+    bool written;
+} i6c_curve_t;
+
+enum { CURVE_BRIGHTNESS, CURVE_CONTRAST, CURVE_SATURATION, CURVE_SHARPNESS, CURVE_COUNT };
+
+static i6c_curve_t g_curve[CURVE_COUNT] = {
+    [CURVE_BRIGHTNESS] = {"brightness", IQ_BRIGHTNESS_MOD, MI3_ISP_LEVEL_AUTO_OFF,
+                          MI3_ISP_LEVEL_ENTRY_SIZE, 4, 1, MI3_ISP_LEVEL_MAX, I6C_CURVE_ADD, false},
+    [CURVE_CONTRAST] = {"contrast", IQ_CONTRAST_MOD, MI3_ISP_LEVEL_AUTO_OFF,
+                        MI3_ISP_LEVEL_ENTRY_SIZE, 4, 1, MI3_ISP_LEVEL_MAX, I6C_CURVE_ADD, false},
+    [CURVE_SATURATION] = {"saturation", IQ_SATURATION_MOD,
+                          MI3_ISP_SATURATION_AUTO_OFF + MI3_ISP_SATURATION_ALLSTR_OFF,
+                          MI3_ISP_SATURATION_ENTRY_SIZE, 1, 1, MI3_ISP_SATURATION_ALLSTR_MAX,
+                          I6C_CURVE_MUL, true},
+    /*
+     * The six pre-gains (three bands each of the undirectional and the
+     * directional sharpener) lead every 368-byte entry, as they lead the manual
+     * block. Everything after them -- coring, the edge gain, the motion and
+     * state weights -- keeps the tuner's per-gain values, which is the part the
+     * manual-mode knob lost.
+     */
+    [CURVE_SHARPNESS] = {"sharpness", IQ_SHARPNESS,
+                         MI3_ISP_SHARPNESS_AUTO_OFF + MI3_ISP_SHARPNESS_STRENGTH_OFF,
+                         MI3_ISP_SHARPNESS_ENTRY_SIZE, 1, MI3_ISP_SHARPNESS_STRENGTH_N,
+                         MI3_ISP_SHARPNESS_STRENGTH_MAX, I6C_CURVE_MUL, false},
+};
+
+static uint16_t i6c_curve_off(const i6c_curve_t *c, unsigned int e, unsigned int f)
+{
+    return (uint16_t)(c->off + e * c->stride + f * c->width);
+}
+
+/* Read the tuning's entries, once per load, before anything of ours is in them. */
+static void i6c_curve_learn(i6c_curve_t *c, const uint8_t *buf)
+{
+    unsigned int e, f;
+
+    if (c->fresh)
+        return;
+    c->fresh = true;
+    c->written = false;
+    c->base_valid = false;
+    c->tuned_on = i6c_iq_read(buf, MI3_ISP_IQ_ENABLE_OFF, 4) != 0;
+    c->tuned_manual = i6c_iq_read(buf, MI3_ISP_IQ_OP_TYPE_OFF, 4) != MI3_ISP_OP_TYPE_AUTO;
+
+    for (e = 0; e < I6C_CURVE_ENTRIES; e++)
+        for (f = 0; f < c->fields; f++) {
+            uint32_t v = i6c_iq_read(buf, i6c_curve_off(c, e, f), c->width);
+
+            /* Out of range is a layout that no longer matches, not a tuning. */
+            if (v > (uint32_t)c->max) {
+                HAL_LOG_WARN("isp: %s entry %u field %u reads %u, past its 0..%d -- the "
+                             "module's layout does not match; leaving it alone",
+                             c->name, e, f, v, c->max);
+                return;
+            }
+            c->base[e * c->fields + f] = (uint16_t)v;
+        }
+    c->base_valid = true;
+    HAL_LOG_DBG("isp: %s curve from the tuning, %u at the lowest gain and %u at the highest",
+                c->name, c->base[0], c->base[(I6C_CURVE_ENTRIES - 1) * c->fields]);
+}
+
+/* What MUL may scale by before the tallest entry leaves the field, in knob units. */
+static int32_t i6c_curve_gain_cap(const i6c_curve_t *c)
+{
+    int32_t mx = 0;
+    unsigned int i;
+
+    for (i = 0; i < (unsigned int)I6C_CURVE_ENTRIES * c->fields; i++)
+        if (c->base[i] > mx)
+            mx = c->base[i];
+
+    return mx ? (c->max * I6C_CURVE_KNOB_UNITY) / mx : I6C_CURVE_KNOB_MAX;
+}
+
+static int32_t i6c_curve_entry(const i6c_curve_t *c, int32_t base, int32_t knob)
+{
+    int32_t v;
+
+    if (c->op == I6C_CURVE_ADD)
+        v = base + ((knob - I6C_CURVE_KNOB_UNITY) * c->max) / I6C_CURVE_KNOB_MAX;
+    else
+        v = (base * knob + I6C_CURVE_KNOB_UNITY / 2) / I6C_CURVE_KNOB_UNITY;
+
+    if (v < 0)
+        return 0;
+    if (v > c->max)
+        return c->max;
+    return v;
+}
+
+/*
+ * Write a knob into a curve, or hand the curve back to the tuning.
+ *
+ * RSS_ISP_AUTO puts the tuning's own entries and switch back, and is a no-op
+ * when nothing of ours is there: a tuning reload has already put them back, and
+ * an untouched module is not ours to write. Any other value switches the module
+ * on if the tuning left it off, since a value written into a disabled module
+ * reads back and changes nothing.
+ *
+ * 50 included: on a module the tuning left off, 50 turns on the tuner's own
+ * entries, which the picture was not using, so neutral is not "no change"
+ * there. A disabled module whose entries are all zero then renders zero at
+ * every value of a scaling knob. The GC8613 tuning has all four modules on;
+ * the vector rows above have the same rule.
+ */
+static int i6c_curve_apply(infinity6c_state_t *st, int which, const int *slot)
+{
+    i6c_curve_t *c = &g_curve[which];
+    uint8_t buf[I6C_IQ_PAYLOAD_MAX];
+    unsigned int e, f;
+    int knob;
+    int ret;
+
+    ret = i6c_iq_fetch(st, c->row, buf);
+    if (ret != RSS_OK)
+        return ret;
+    i6c_curve_learn(c, buf);
+
+    /* The knob is read after the fetch, not before, so a set from another
+     * thread that lands while this one fetches is the value written, as in
+     * i6c_strat_apply. */
+    knob = *slot;
+
+    if (knob == RSS_ISP_AUTO) {
+        if (!c->written)
+            return RSS_OK;
+        if (!c->base_valid)
+            return RSS_ERR_NOTSUP;
+        for (e = 0; e < I6C_CURVE_ENTRIES; e++)
+            for (f = 0; f < c->fields; f++)
+                i6c_iq_write(buf, i6c_curve_off(c, e, f), c->width, c->base[e * c->fields + f]);
+        i6c_iq_write(buf, MI3_ISP_IQ_ENABLE_OFF, 4, c->tuned_on ? 1u : 0u);
+        ret = i6c_iq_store(st, c->row, buf);
+        if (ret == RSS_OK) {
+            c->written = false;
+            HAL_LOG_DBG("isp: %s curve handed back to the tuning", c->name);
+        }
+        return ret;
+    }
+
+    if (!c->base_valid)
+        return RSS_ERR_NOTSUP;
+
+    if (c->op == I6C_CURVE_MUL && c->cap_gain) {
+        int32_t cap = i6c_curve_gain_cap(c);
+
+        if (knob > cap)
+            knob = cap;
+    }
+
+    /*
+     * A tuning that ships the module in manual is reading stManual, so the
+     * entries written here are not the ones in use. Said, not corrected, as
+     * for a gain run.
+     */
+    if (i6c_iq_read(buf, MI3_ISP_IQ_OP_TYPE_OFF, 4) != MI3_ISP_OP_TYPE_AUTO)
+        HAL_LOG_WARN("isp: %s -- this tuning has the module in manual, so the per-gain entries "
+                     "written here are not the ones the ISP reads",
+                     c->name);
+
+    for (e = 0; e < I6C_CURVE_ENTRIES; e++)
+        for (f = 0; f < c->fields; f++)
+            i6c_iq_write(buf, i6c_curve_off(c, e, f), c->width,
+                         (uint32_t)i6c_curve_entry(c, c->base[e * c->fields + f], knob));
+    if (!i6c_iq_read(buf, MI3_ISP_IQ_ENABLE_OFF, 4)) {
+        HAL_LOG_INFO("isp: %s is disabled in this tuning and is switched on for the value; auto "
+                     "hands the switch back",
+                     c->name);
+        i6c_iq_write(buf, MI3_ISP_IQ_ENABLE_OFF, 4, 1);
+    }
+
+    ret = i6c_iq_store(st, c->row, buf);
+    if (ret == RSS_OK) {
+        c->written = true;
+        HAL_LOG_DBG("isp: %s = %d on the tuning's curve (%u -> %d at the lowest gain)", c->name,
+                    knob, c->base[0], i6c_curve_entry(c, c->base[0], knob));
+    }
+    return ret;
+}
+
+/* Whether a curve has a tuning to move: its module answered and its layout read. */
+static bool i6c_curve_usable(int which)
+{
+    return g_curve[which].base_valid;
+}
+
+/* Arm every curve to re-read its tuning at the next fetch, as a load requires. */
+static void i6c_curves_stale(void)
+{
+    size_t i;
+
+    for (i = 0; i < CURVE_COUNT; i++) {
+        g_curve[i].fresh = false;
+        g_curve[i].written = false;
+    }
+}
+
+/*
+ * The state of the knobs defined with the image knobs below and applied by the
+ * flush above them: sharpness's value, the exposure strategy's two offsets
+ * over the tuning's block, and the white balance asked for.
+ */
+static int g_sharp_val = RSS_ISP_AUTO;
+
+static struct {
+    uint8_t tuning[MI3_ISP_AE_STRATEGY_EX_SIZE];
+    bool fresh;   /* tuning[] read since the last load */
+    bool written; /* the block holds a value of ours */
+    int hlc;
+    int blc;
+} g_strat;
+
+static struct {
+    rss_wb_config_t cfg;
+    bool set;            /* asked for since start; the flush re-applies it after a reload */
+    bool fresh;          /* tuned_mode read since the last load */
+    uint32_t tuned_mode; /* the tuning's own AWB mode, which auto hands back */
+} g_wb = {{RSS_WB_AUTO, 0, 0, 0}, false, false, 0};
+
+static int i6c_strat_apply(infinity6c_state_t *st);
+static int i6c_wb_apply(infinity6c_state_t *st);
+
+/* ================================================================
  * THE COLOUR TRANSFORM
  * ================================================================ */
 
@@ -1500,8 +1828,10 @@ static struct {
 
     /*
      * Whether the tuning enables ColorTransEX, the preset selector that takes
-     * the matrix out of the path (i6c_ct_check_ex). The knobs then change
-     * nothing, and the caps say so (overridden).
+     * the matrix out of the path (i6c_ct_check_ex). The knobs then go to the
+     * vendor's own Brightness, Contrast and Saturation modules instead (THE
+     * VENDOR CURVES), and only a knob whose module cannot be used is reported
+     * overridden.
      */
     bool preset;
 
@@ -1726,10 +2056,11 @@ static void i6c_ct_capture(const uint8_t *buf)
  *
  * Reported rather than corrected. Which conversion the ISP runs is the tuning
  * binary's decision, and switching a module off behind the tuner's back to make
- * raptor's knobs work is a bigger change than the knobs are worth. Reported in
- * the caps as well as the log: the three knobs publish overridden while the
- * preset is on, so a client can show them as not applied instead of offering
- * controls that do nothing.
+ * raptor's knobs work is a bigger change than the knobs are worth. The three
+ * knobs go to the vendor's own modules instead (i6c_ct_apply_curves), and the
+ * caps report overridden only for a knob whose module cannot be used, so a
+ * client can show it as not applied instead of offering a control that does
+ * nothing.
  */
 static void i6c_ct_check_ex(infinity6c_state_t *st)
 {
@@ -1744,10 +2075,37 @@ static void i6c_ct_check_ex(infinity6c_state_t *st)
 
     g_ct.preset = true;
 
-    HAL_LOG_WARN("isp: this tuning enables the colour transform preset (type %u), which "
-                 "overrides the custom matrix -- brightness, contrast and saturation will read "
-                 "back as set and change nothing until the tuning binary disables it",
+    HAL_LOG_INFO("isp: this tuning enables the colour transform preset (type %u), which "
+                 "overrides the custom matrix -- brightness, contrast and saturation move the "
+                 "tuning's own Brightness, Contrast and Saturation curves instead",
                  i6c_iq_read(buf, MI3_ISP_CT_EX_MODE_OFF, 1));
+}
+
+/*
+ * The three knobs on the vendor's own modules, for a tuning whose ColorTransEX
+ * preset takes the matrix out of the path.
+ *
+ * The matrix is not written at all then: the preset decides the conversion, and
+ * a block of ours behind it would only be something to explain later. Each knob
+ * moves its module's per-gain curve about the tuning's own, so an untouched knob
+ * leaves its module exactly as the tuning loaded it. All three are applied; the
+ * error returned is the one of the knob being set (which), or the first of the
+ * three for the flush (which < 0), so a sibling's unreadable module does not
+ * fail a knob that was written.
+ */
+static int i6c_ct_apply_curves(infinity6c_state_t *st, int which)
+{
+    static const int curve[CT_KNOB_COUNT] = {CURVE_BRIGHTNESS, CURVE_CONTRAST, CURVE_SATURATION};
+    int first = RSS_OK;
+    int i;
+
+    for (i = 0; i < CT_KNOB_COUNT; i++) {
+        int ret = i6c_curve_apply(st, curve[i], &g_ct.val[i]);
+
+        if (ret != RSS_OK && first == RSS_OK && (which < 0 || which == i))
+            first = ret;
+    }
+    return first;
 }
 
 /*
@@ -1763,8 +2121,12 @@ static void i6c_ct_check_ex(infinity6c_state_t *st)
  * by one count would carry whatever the enable itself does, which is the one
  * thing a knob must not do. Enabled from the first frame, every knob is a pure
  * delta from a rendering that does not move again.
+ *
+ * Under a ColorTransEX preset none of that happens: the preset takes this
+ * module out of the path, so nothing is written to it, and the three knobs go
+ * to the vendor's own modules (i6c_ct_apply_curves).
  */
-static int i6c_ct_apply(infinity6c_state_t *st)
+static int i6c_ct_apply(infinity6c_state_t *st, int which)
 {
     uint8_t buf[I6C_IQ_PAYLOAD_MAX];
     int32_t gain[CT_KNOB_COUNT];
@@ -1781,6 +2143,8 @@ static int i6c_ct_apply(infinity6c_state_t *st)
         i6c_ct_capture(buf);
         i6c_ct_check_ex(st);
     }
+    if (g_ct.preset)
+        return i6c_ct_apply_curves(st, which);
     if (!g_ct.usable)
         return RSS_ERR_NOTSUP;
 
@@ -1863,7 +2227,7 @@ static int i6c_ct_set(void *ctx, int which, int val)
         return RSS_OK;
     }
 
-    return i6c_ct_apply(st);
+    return i6c_ct_apply(st, which);
 }
 
 /*
@@ -1939,15 +2303,11 @@ void i6c_isp_flush_knobs(infinity6c_state_t *st)
         return;
 
     /*
-     * Set before the loop rather than after, so a knob changed from another
-     * thread while this runs takes the direct path instead of being queued for a
-     * flush that has already passed it.
-     */
-    st->isp_knobs_live = true;
-
-    /*
      * Everything read out of the tuning is stale now the tuning has just
-     * loaded, and the fetches below are where it is re-read. Every row, not
+     * loaded, and the fetches below are where it is re-read. Marked before the
+     * ISP goes live, not after: a knob set from another thread in between would
+     * otherwise read the fresh tuning, write over it, and then have its own
+     * write taken for the tuning by the invalidation that followed. Every row, not
      * just the ones that learn a baseline: a module's switch has to be re-read
      * too, and a tuning load is exactly when it can have changed.
      *
@@ -1960,6 +2320,16 @@ void i6c_isp_flush_knobs(infinity6c_state_t *st)
     for (i = 0; i < IQ_PARAM_COUNT; i++)
         g_iq[i].tuning_stale = true;
     g_ct.base_valid = false;
+    i6c_curves_stale();
+    g_strat.fresh = false;
+    g_wb.fresh = false;
+
+    /*
+     * Set before the loop rather than after, so a knob changed from another
+     * thread while this runs takes the direct path instead of being queued for a
+     * flush that has already passed it.
+     */
+    st->isp_knobs_live = true;
 
     for (i = 0; i < IQ_PARAM_COUNT; i++) {
         i6c_iq_param_t *p = &g_iq[i];
@@ -1975,9 +2345,20 @@ void i6c_isp_flush_knobs(infinity6c_state_t *st)
      * has been set: it re-reads the tuner's matrix through the flag cleared
      * above, and it switches the module on, which happens at neutral too. See
      * i6c_ct_apply for why the enable is not deferred to the first non-neutral
-     * value.
+     * value. Under a ColorTransEX preset it writes nothing to that module and
+     * hands the three knobs to their curves instead.
      */
-    i6c_ct_apply(st);
+    i6c_ct_apply(st, -1);
+
+    /*
+     * The curve knobs and the exposure strategy re-read their tuning through the
+     * flags cleared above; an untouched one only reads. White balance only if it
+     * was ever asked for: the tuning's AWB attributes are otherwise not ours.
+     */
+    i6c_curve_apply(st, CURVE_SHARPNESS, &g_sharp_val);
+    i6c_strat_apply(st);
+    if (g_wb.set)
+        i6c_wb_apply(st);
 
     /*
      * Anti-flicker (FlickerEx) rides the same gate: it is an AE call that would
@@ -2003,6 +2384,9 @@ void i6c_isp_forget_knobs(void)
         g_iq[i].overridden = false;
     }
     g_ct.base_valid = false;
+    i6c_curves_stale();
+    g_strat.fresh = false;
+    g_wb.fresh = false;
 }
 
 /* ================================================================
@@ -2011,8 +2395,10 @@ void i6c_isp_forget_knobs(void)
 
 /*
  * Brightness, contrast and saturation, all three composed into the colour
- * transform rather than written to the MI module of the same name. The reasons
- * are above i6c_ct_apply; what matters here is that the published range and
+ * transform rather than written to the MI module of the same name, unless the
+ * tuning's ColorTransEX preset takes the transform out of the path; then they
+ * move those modules' curves (i6c_ct_apply_curves). The reasons are above
+ * i6c_ct_apply; what matters here is that the published range and
  * neutral are the ones brightness and contrast always had, so this is a change
  * of mechanism and not of interface.
  *
@@ -2054,9 +2440,6 @@ int hal_isp_get_saturation(void *ctx, int *val)
 }
 
 /*
- * Sharpness: a per-band table driven as a run; see i6c_iq_apply_vector for what
- * a single number does to one.
- *
  * NO SINTER HERE, DELIBERATELY
  *
  * Spatial luma denoise -- raptor's "sinter", MI's NrLumaAdv -- was published
@@ -2108,49 +2491,352 @@ int hal_isp_get_temper_strength(void *ctx, int *val)
 }
 
 /*
- * Sharpness is implemented and not published: hal_common.c leaves the ops NULL,
- * so rvd answers RSS_ERR_NOTSUP and the knob is absent from get-isp-caps. The
- * code stays because the row and its ABI are correct -- what is wrong is the
- * trade, and that is a property of the module rather than of this file.
+ * Sharpness, published at last, as a curve knob (THE VENDOR CURVES).
  *
- * The six band gains this writes are real and reaching them costs enOpType, as
- * it does for every auto/manual module here. What makes sharpness different
- * from DRC, where the same trade was taken deliberately, is what else is inside
- * the block that swaps in. On the IMX335 tuning this board ships, stManual
- * differs from the interpolated auto curve in 24 of its 39 fields, and the ones
- * that matter are all weaker:
+ * It was withheld while the only way to reach the six band gains was the manual
+ * block, because what swaps in with it is a far weaker sharpener: on the IMX335
+ * tuning stManual differs from the interpolated auto curve in 24 of its 39
+ * fields, EdgeGain 40 -> 8 and the state weights 180/256 -> 32 among them, and
+ * on an SSC377QE every point of the manual knob measured softer than not
+ * touching it (gradient energy 4790 in auto, 1224 to 1794 across the knob).
  *
- *   EdgeGain        40                     ->  8
- *   UDWeiByState    180 180 128 128        ->  32 32 128 128
- *   DWeiByState     256 256 128 128        ->  32 32 128 128
+ * The curve knob never leaves auto. It scales the six pre-gains in each of the
+ * sixteen gain entries about the tuner's own values -- 0 is no pre-gain at any
+ * gain, 50 the tuning, 100 twice it -- and every other field of every entry,
+ * EdgeGain and the weights included, stays the tuner's. That is the shape the
+ * note here used to describe as the version that would work.
  *
- * None of those is inside the run, so the knob pins the pre-gains wherever it
- * is asked and the gate behind them stays shut. Measured on an SSC377QE, mean
- * gradient energy over five frames of a 1280x960 crop, run-to-run spread 1-2%:
+ * Clamped per field at 127 rather than by capping the gain: a tuning that sets
+ * one band to the maximum would otherwise leave the knob nothing above neutral.
  *
- *   auto  4790      sharpness 0  1224      sharpness 40  1610      sharpness 127  1794
- *
- * Every point of the published range is about a third of what the tuning was
- * already doing, and the maximum is softer than not touching it. A knob whose
- * best setting is worse than its absence is not a knob. The 6C gc4653 bin is
- * the same shape -- 28 of 39 fields differ, EdgeGain 180 -> 128 -- so this is
- * the module, not one tuner.
- *
- * There is a version of this that would work, and it is the shape IQ_NR3D uses:
- * write the six gains into the sixteen stAuto entries and never leave auto, so
- * EdgeGain and the rest keep the tuner's values. It is a real extension rather
- * than a reuse -- six fields across sixteen entries is 96 values against
- * IQ_GAINRUN's 16, and the reband pivot becomes per-gain-step -- and it has not
- * been done. Sharpness is a tuning-file adjustment on this SoC until it is.
+ * The IQ_SHARPNESS row stays as the holder of the symbols and payload; its
+ * manual-block vector apply is no longer reached from here.
  */
 int hal_isp_set_sharpness(void *ctx, int val)
 {
-    return i6c_iq_set_scalar(ctx, IQ_SHARPNESS, val);
+    infinity6c_state_t *st = i6c_state(ctx);
+
+    if (!st)
+        return RSS_ERR_INVAL;
+    if (val != RSS_ISP_AUTO && (val < 0 || val > I6C_CURVE_KNOB_MAX))
+        return RSS_ERR_INVAL;
+
+    g_sharp_val = val;
+    if (!st->isp_knobs_live) {
+        HAL_LOG_DBG("isp: sharpness = %d held until the tuning has loaded", val);
+        return RSS_OK;
+    }
+    return i6c_curve_apply(st, CURVE_SHARPNESS, &g_sharp_val);
 }
 
 int hal_isp_get_sharpness(void *ctx, int *val)
 {
-    return i6c_iq_get_scalar(ctx, IQ_SHARPNESS, val);
+    if (!i6c_state(ctx) || !val)
+        return RSS_ERR_INVAL;
+
+    *val = g_sharp_val;
+    return RSS_OK;
+}
+
+/*
+ * Highlight and backlight compensation, both through the AE's extended
+ * exposure strategy (MI_ISP_AE_SetStrategyEx), the one AE lever on this
+ * generation that moves the exposure by what is in the picture.
+ *
+ * The plain strategy call (MI_ISP_AE_SetStrategy) is what the vendor's own
+ * application drives for its HLC, and on the 1230 library it does nothing:
+ * the call succeeds and reads back all zeros, and the AE does not move. The
+ * extended form works, and it has the two halves these knobs want:
+ *
+ *   bright tone   when enough of the frame is above a luma threshold, the AE
+ *                 may lower its target by up to BT_MaxOffsetDown -- highlight
+ *                 compensation
+ *   dark tone     when enough of it is below one, the AE may raise its target
+ *                 by up to DT_MaxOffsetUp -- backlight compensation
+ *
+ * Each knob is that offset, in the AE's own luma counts (its 10-bit average,
+ * ae_luma times four), 0..255. Measured on an MC-A85 module (GC8613 tuning, AE at
+ * rest near 370), AE luma against each offset: highlight 50 -> -51, 100 -> -103,
+ * 200 -> -204; backlight 100 -> +97, 200 -> +205. Highlight 200 also took the
+ * top percentile of the picture from 236 to 208.
+ *
+ * The ceiling of 255 is chosen, not documented. A large highlight offset on a
+ * dim scene can take the AE's luma down to where ric reads night: 400 on that
+ * bench took ae_luma to 12, under ric's 20, and ric switched the unit to night.
+ * 255 keeps the offset well short of that; it was not run on the same scene.
+ *
+ * In target mode, which the GC8613 tuning uses, a set says that the brightest
+ * (or darkest) given share of the statistics should average to its target; the
+ * Y threshold of each point only counts in count mode, and is written so a set
+ * of ours still reads sensibly there.
+ *
+ * The bright-tone set is the tuning's own (the GC8613 bin: the brightest 4 %
+ * toward Y 40, threshold Y 140, at all sixteen brightness points), and
+ * highlight writes its offset into every point of that set. A tuning with no
+ * bright-tone set gets that one.
+ *
+ * The dark-tone set is the tuning's placeholder: sixteen points, of which only
+ * the first is filled (the darkest 5 % toward Y 1.0, threshold Y 5), so an
+ * offset written into it moves nothing -- measured, backlight 200 left the
+ * picture where it was. Backlight therefore brings a set of its own while it is
+ * on: one point, the darkest 30 % lifted toward Y 80 (threshold Y 40), in
+ * target mode. A
+ * tuning whose own dark-tone set was tuned loses it while backlight is on, and
+ * gets it back at 0. Both at once use priority 2, which the vendor's IQ tool
+ * names HDR auto and its API document does not list (it lists 0 and 1). 0 for both hands the block
+ * back exactly as the tuning loaded it.
+ *
+ * Each knob alone also sets the priority to its own tone (0 bright, 1 dark), and
+ * backlight's target mode is the whole block's: on a tuning that enables the
+ * strategy with another priority, or keeps a bright-tone set in count mode, those
+ * are replaced while the knob is on. The GC8613 tuning has the strategy off and
+ * in target mode; the IMX335, IMX415 and GC4653 blocks were not read.
+ */
+#define I6C_STRAT_MAX 255
+#define I6C_STRAT_DT_THDY 40
+#define I6C_STRAT_DT_PERCENTX10 300
+#define I6C_STRAT_DT_TARGETX10 800
+#define I6C_STRAT_MODE_TARGET 1
+#define I6C_STRAT_PRIO_BRIGHT 0
+#define I6C_STRAT_PRIO_DARK 1
+#define I6C_STRAT_PRIO_HDR_AUTO 2
+
+static void i6c_strat_fill(uint8_t *buf, uint16_t off, uint32_t v)
+{
+    unsigned int i;
+
+    for (i = 0; i < MI3_ISP_AE_STRATEGY_EX_N; i++)
+        i6c_iq_write(buf, (uint16_t)(off + 4 * i), 4, v);
+}
+
+static int i6c_strat_apply(infinity6c_state_t *st)
+{
+    uint8_t buf[I6C_IQ_PAYLOAD_MAX];
+    uint32_t prio;
+    int ret;
+
+    ret = i6c_iq_fetch(st, AE_STRATEGY_EX, buf);
+    if (ret != RSS_OK)
+        return ret;
+    if (!g_strat.fresh) {
+        memcpy(g_strat.tuning, buf, sizeof(g_strat.tuning));
+        g_strat.fresh = true;
+        g_strat.written = false;
+    }
+
+    if (!g_strat.hlc && !g_strat.blc) {
+        if (!g_strat.written)
+            return RSS_OK;
+        memcpy(buf, g_strat.tuning, sizeof(g_strat.tuning));
+        ret = i6c_iq_store(st, AE_STRATEGY_EX, buf);
+        if (ret == RSS_OK) {
+            g_strat.written = false;
+            HAL_LOG_DBG("isp: exposure strategy handed back to the tuning");
+        }
+        return ret;
+    }
+
+    memcpy(buf, g_strat.tuning, sizeof(g_strat.tuning));
+    i6c_iq_write(buf, MI3_ISP_AE_STRATEGY_EX_ENABLE_OFF, 4, 1);
+
+    if (g_strat.hlc) {
+        /* A tuning with no bright-tone set gets the GC8613's one. */
+        if (!i6c_iq_read(buf, MI3_ISP_AE_STRATEGY_EX_BT_NUM_OFF, 2)) {
+            i6c_iq_write(buf, MI3_ISP_AE_STRATEGY_EX_BT_NUM_OFF, 2, 1);
+            i6c_iq_write(buf, MI3_ISP_AE_STRATEGY_EX_BT_THDY_OFF, 4, 140);
+            i6c_iq_write(buf, MI3_ISP_AE_STRATEGY_EX_BT_PERCENT_OFF, 4, 40);
+            i6c_iq_write(buf, MI3_ISP_AE_STRATEGY_EX_BT_TARGET_OFF, 4, 400);
+            i6c_iq_write(buf, MI3_ISP_AE_STRATEGY_EX_MODE_OFF, 4, I6C_STRAT_MODE_TARGET);
+        }
+        i6c_strat_fill(buf, MI3_ISP_AE_STRATEGY_EX_BT_OFFSET_DOWN_OFF, (uint32_t)g_strat.hlc);
+    }
+    if (g_strat.blc) {
+        /* One point of ours in place of the tuning's placeholder (see above). */
+        i6c_iq_write(buf, MI3_ISP_AE_STRATEGY_EX_DT_NUM_OFF, 2, 1);
+        i6c_iq_write(buf, MI3_ISP_AE_STRATEGY_EX_DT_BV_OFF, 4, 0);
+        i6c_iq_write(buf, MI3_ISP_AE_STRATEGY_EX_DT_THDY_OFF, 4, I6C_STRAT_DT_THDY);
+        i6c_iq_write(buf, MI3_ISP_AE_STRATEGY_EX_DT_PERCENT_OFF, 4, I6C_STRAT_DT_PERCENTX10);
+        i6c_iq_write(buf, MI3_ISP_AE_STRATEGY_EX_DT_TARGET_OFF, 4, I6C_STRAT_DT_TARGETX10);
+        i6c_iq_write(buf, MI3_ISP_AE_STRATEGY_EX_DT_OFFSET_UP_OFF, 4, (uint32_t)g_strat.blc);
+        i6c_iq_write(buf, MI3_ISP_AE_STRATEGY_EX_MODE_OFF, 4, I6C_STRAT_MODE_TARGET);
+    }
+    prio = g_strat.hlc && g_strat.blc ? I6C_STRAT_PRIO_HDR_AUTO
+           : g_strat.blc              ? I6C_STRAT_PRIO_DARK
+                                      : I6C_STRAT_PRIO_BRIGHT;
+    i6c_iq_write(buf, MI3_ISP_AE_STRATEGY_EX_PRIORITY_OFF, 4, prio);
+
+    ret = i6c_iq_store(st, AE_STRATEGY_EX, buf);
+    if (ret == RSS_OK) {
+        g_strat.written = true;
+        HAL_LOG_DBG("isp: exposure strategy highlight %d backlight %d (priority %u)", g_strat.hlc,
+                    g_strat.blc, prio);
+    }
+    return ret;
+}
+
+static int i6c_strat_set(void *ctx, int *slot, int val, const char *what)
+{
+    infinity6c_state_t *st = i6c_state(ctx);
+
+    if (!st)
+        return RSS_ERR_INVAL;
+    if (val < 0 || val > I6C_STRAT_MAX)
+        return RSS_ERR_INVAL;
+
+    *slot = val;
+    (void)what; /* used only by HAL_LOG_DBG, which a build without DEBUG drops */
+    if (!st->isp_knobs_live) {
+        HAL_LOG_DBG("isp: %s = %d held until the tuning has loaded", what, val);
+        return RSS_OK;
+    }
+    return i6c_strat_apply(st);
+}
+
+int hal_isp_set_highlight_depress(void *ctx, int val)
+{
+    return i6c_strat_set(ctx, &g_strat.hlc, val, "highlight_depress");
+}
+
+int hal_isp_get_highlight_depress(void *ctx, int *val)
+{
+    if (!i6c_state(ctx) || !val)
+        return RSS_ERR_INVAL;
+    *val = g_strat.hlc;
+    return RSS_OK;
+}
+
+int hal_isp_set_backlight_comp(void *ctx, int val)
+{
+    return i6c_strat_set(ctx, &g_strat.blc, val, "backlight_comp");
+}
+
+int hal_isp_get_backlight_comp(void *ctx, int *val)
+{
+    if (!i6c_state(ctx) || !val)
+        return RSS_ERR_INVAL;
+    *val = g_strat.blc;
+    return RSS_OK;
+}
+
+/*
+ * White balance: auto, or manual gains, through the AWB's attribute block.
+ *
+ * Gains are MI's own, 1024 per unit and 0..8191 (MI3_ISP_AWB_GAIN_MAX; the library
+ * drops a write of 8192 whole) -- the units get-exposure's
+ * wb_rgain and wb_bgain already report, so a client can read the gains auto
+ * has settled on and pin them. A gain given as 0 keeps the one already set;
+ * green writes both Gr and Gb. The preset modes (daylight, cloudy and the rest)
+ * are not offered: they would need a colour temperature per name, which is the
+ * tuning's to know, so they answer not supported.
+ *
+ * Measured on an MC-A85 module: auto settles near R 1725, B 2111; manual R 2048,
+ * G 1024, B 1024 took the picture's B/G from 0.95 to 0.20 (strongly yellow),
+ * and auto brought it back to 0.94.
+ */
+#define I6C_WB_UNITY 1024
+
+static int i6c_wb_apply(infinity6c_state_t *st)
+{
+    uint8_t buf[I6C_IQ_PAYLOAD_MAX];
+    int ret;
+
+    ret = i6c_iq_fetch(st, AWB_ATTR, buf);
+    if (ret != RSS_OK)
+        return ret;
+    if (!g_wb.fresh) {
+        g_wb.tuned_mode = i6c_iq_read(buf, MI3_ISP_AWB_ATTR_MODE_OFF, 4);
+        g_wb.fresh = true;
+    }
+
+    /*
+     * Auto hands back the tuning's own mode -- auto, or the colour-temperature
+     * manual mode (2) a tuning may ship, which get-wb also reports as auto --
+     * and plain auto only where the tuning itself shipped manual gains.
+     */
+    if (g_wb.cfg.mode == RSS_WB_AUTO) {
+        i6c_iq_write(buf, MI3_ISP_AWB_ATTR_MODE_OFF, 4, g_wb.tuned_mode == 1 ? 0 : g_wb.tuned_mode);
+    } else {
+        if (g_wb.cfg.r_gain)
+            i6c_iq_write(buf, MI3_ISP_AWB_ATTR_RGAIN_OFF, 2, g_wb.cfg.r_gain);
+        if (g_wb.cfg.g_gain) {
+            i6c_iq_write(buf, MI3_ISP_AWB_ATTR_GRGAIN_OFF, 2, g_wb.cfg.g_gain);
+            i6c_iq_write(buf, MI3_ISP_AWB_ATTR_GBGAIN_OFF, 2, g_wb.cfg.g_gain);
+        }
+        if (g_wb.cfg.b_gain)
+            i6c_iq_write(buf, MI3_ISP_AWB_ATTR_BGAIN_OFF, 2, g_wb.cfg.b_gain);
+        i6c_iq_write(buf, MI3_ISP_AWB_ATTR_MODE_OFF, 4, 1);
+    }
+
+    ret = i6c_iq_store(st, AWB_ATTR, buf);
+    if (ret == RSS_OK)
+        HAL_LOG_DBG("isp: white balance %s r=%u g=%u b=%u",
+                    g_wb.cfg.mode == RSS_WB_AUTO ? "auto" : "manual", g_wb.cfg.r_gain,
+                    g_wb.cfg.g_gain, g_wb.cfg.b_gain);
+    return ret;
+}
+
+int hal_isp_set_wb(void *ctx, const rss_wb_config_t *wb)
+{
+    infinity6c_state_t *st = i6c_state(ctx);
+
+    if (!st || !wb)
+        return RSS_ERR_INVAL;
+    if (wb->mode != RSS_WB_AUTO && wb->mode != RSS_WB_MANUAL)
+        return RSS_ERR_NOTSUP;
+    /* The gains only mean something in manual; auto ignores whatever came with it. */
+    if (wb->mode == RSS_WB_MANUAL &&
+        (wb->r_gain > MI3_ISP_AWB_GAIN_MAX || wb->g_gain > MI3_ISP_AWB_GAIN_MAX ||
+         wb->b_gain > MI3_ISP_AWB_GAIN_MAX))
+        return RSS_ERR_INVAL;
+
+    g_wb.cfg = *wb;
+    g_wb.set = true;
+    if (!st->isp_knobs_live) {
+        HAL_LOG_DBG("isp: white balance held until the tuning has loaded");
+        return RSS_OK;
+    }
+    return i6c_wb_apply(st);
+}
+
+/*
+ * The mode the AWB is in, and its gains: the manual ones in manual, and in auto
+ * the ones it has settled on, from the CUS3A status, so the reply is something
+ * a client can pin with set-wb.
+ */
+int hal_isp_get_wb(void *ctx, rss_wb_config_t *wb)
+{
+    infinity6c_state_t *st = i6c_state(ctx);
+    uint8_t buf[I6C_IQ_PAYLOAD_MAX];
+    mi3_isp_cus3a_awb_info_t awb;
+
+    if (!st || !wb)
+        return RSS_ERR_INVAL;
+
+    if (!st->isp_knobs_live || i6c_iq_fetch(st, AWB_ATTR, buf) != RSS_OK) {
+        *wb = g_wb.cfg;
+        return RSS_OK;
+    }
+
+    memset(wb, 0, sizeof(*wb));
+    if (i6c_iq_read(buf, MI3_ISP_AWB_ATTR_MODE_OFF, 4) == 1) {
+        wb->mode = RSS_WB_MANUAL;
+        wb->r_gain = (uint16_t)i6c_iq_read(buf, MI3_ISP_AWB_ATTR_RGAIN_OFF, 2);
+        wb->g_gain = (uint16_t)i6c_iq_read(buf, MI3_ISP_AWB_ATTR_GRGAIN_OFF, 2);
+        wb->b_gain = (uint16_t)i6c_iq_read(buf, MI3_ISP_AWB_ATTR_BGAIN_OFF, 2);
+        return RSS_OK;
+    }
+
+    /* Auto, and the colour-temperature manual mode (2) a tuning may ship, which
+     * this interface has no word for: both report the gains AWB has settled on. */
+    wb->mode = RSS_WB_AUTO;
+    if (st->isp.awb_status && st->isp.awb_status(I6C_DEV_ID(I6C_ISP_DEV), I6C_ISP_CHN, &awb) == 0) {
+        wb->r_gain = (uint16_t)awb.cur_r_gain;
+        wb->g_gain = (uint16_t)awb.cur_g_gain;
+        wb->b_gain = (uint16_t)awb.cur_b_gain;
+    } else {
+        wb->g_gain = I6C_WB_UNITY;
+    }
+    return RSS_OK;
 }
 
 /*
@@ -2596,7 +3282,8 @@ int hal_isp_get_hvflip(void *ctx, int *hflip, int *vflip)
  * control protocol call them "drc_strength" and "defog_strength". Only the
  * keys named here answer, which keeps the caps reply and hal_common.c's ops
  * table describing the same set -- something this platform declines to publish,
- * like sharpness, is absent from both.
+ * like hue, is absent from both. Sharpness and the exposure strategy's two
+ * offsets answer ahead of the table, from their own state.
  *
  * Two kinds of knob answer through it, which is why there are two columns. A
  * row's caps are the MI field's own bounds; the three composed into the colour
@@ -2624,6 +3311,36 @@ int hal_isp_get_knob_caps(void *ctx, const char *name, rss_isp_knob_t *caps)
     if (!st || !name || !caps)
         return RSS_ERR_INVAL;
 
+    /*
+     * Sharpness is a curve knob, on the composed knobs' 0..100 about 50; the
+     * module's switch is whatever the tuning left it, so enabled is assumed
+     * until the curve has read it. Highlight and backlight compensation are
+     * the exposure strategy's offsets, 0..255 AE luma counts, where 0 is the
+     * tuning's own strategy and so the neutral -- they have no auto beyond it.
+     */
+    if (strcmp(name, "sharpness") == 0) {
+        caps->min = 0;
+        caps->max = I6C_CURVE_KNOB_MAX;
+        caps->neutral = I6C_CURVE_KNOB_UNITY;
+        caps->has_auto = true;
+        /* Before the first frame enabled is assumed; after it, the module must
+         * have been read and recognised. A tuning that ships it in manual reads
+         * none of the entries the knob moves: overridden. */
+        caps->enabled = !st->isp_knobs_live ||
+                        (g_curve[CURVE_SHARPNESS].fresh && g_curve[CURVE_SHARPNESS].base_valid);
+        caps->overridden = g_curve[CURVE_SHARPNESS].fresh && g_curve[CURVE_SHARPNESS].tuned_manual;
+        return RSS_OK;
+    }
+    if (strcmp(name, "highlight_depress") == 0 || strcmp(name, "backlight_comp") == 0) {
+        caps->min = 0;
+        caps->max = I6C_STRAT_MAX;
+        caps->neutral = 0;
+        caps->has_auto = false;
+        caps->enabled = !st->isp_knobs_live || g_strat.fresh;
+        caps->overridden = false;
+        return RSS_OK;
+    }
+
     for (i = 0; i < sizeof(i6c_knob_keys) / sizeof(i6c_knob_keys[0]); i++)
         if (strcmp(i6c_knob_keys[i].key, name) == 0)
             break;
@@ -2637,15 +3354,24 @@ int hal_isp_get_knob_caps(void *ctx, const char *name, rss_isp_knob_t *caps)
      * exactly that; enabled is whether the tuning left a transform there to
      * scale, which is the one way these three can be unavailable, and
      * overridden whether a ColorTransEX preset has taken the matrix out of
-     * the path, which leaves them accepted and without effect.
+     * the path and the knob's own vendor module cannot carry it instead
+     * (unreadable, or shipped in manual so its entries are not read).
      */
     if (i6c_knob_keys[i].idx < 0) {
+        /* Under the preset, each knob by its own module: one unreadable module
+         * overrides that knob only. */
+        static const int curve[CT_KNOB_COUNT] = {CURVE_BRIGHTNESS, CURVE_CONTRAST,
+                                                 CURVE_SATURATION};
+        const i6c_curve_t *cv = &g_curve[curve[i6c_knob_keys[i].ct]];
+        bool usable = g_ct.preset ? i6c_curve_usable(curve[i6c_knob_keys[i].ct]) : g_ct.usable;
+
         caps->min = 0;
         caps->max = I6C_CT_KNOB_MAX;
         caps->neutral = I6C_CT_KNOB_UNITY;
         caps->has_auto = true;
-        caps->enabled = !g_ct.base_valid || g_ct.usable;
-        caps->overridden = g_ct.base_valid && g_ct.preset;
+        caps->enabled = !g_ct.base_valid || usable;
+        caps->overridden =
+            g_ct.base_valid && g_ct.preset && (!usable || (cv->fresh && cv->tuned_manual));
         return RSS_OK;
     }
 
