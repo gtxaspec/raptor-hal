@@ -116,6 +116,13 @@ int hal_enc_set_bitrate(void *ctx, int chn, uint32_t bitrate);
 int hal_enc_set_gop(void *ctx, int chn, uint32_t gop_length);
 int hal_enc_set_fps(void *ctx, int chn, uint32_t fps_num, uint32_t fps_den);
 int hal_enc_query(void *ctx, int chn, bool *busy);
+int hal_enc_set_qp(void *ctx, int chn, int qp);
+int hal_enc_set_qp_bounds(void *ctx, int chn, int min_qp, int max_qp);
+int hal_enc_set_qp_ip_delta(void *ctx, int chn, int delta);
+int hal_enc_set_qp_bounds_per_frame(void *ctx, int chn, int min_i, int max_i, int min_p, int max_p);
+int hal_enc_set_max_pic_size(void *ctx, int chn, uint32_t max_i_kbits, uint32_t max_p_kbits);
+int hal_enc_set_super_frame(void *ctx, int chn, const rss_super_frame_cfg_t *cfg);
+int hal_enc_get_super_frame(void *ctx, int chn, rss_super_frame_cfg_t *cfg);
 
 /* ── ISP tuning (infinity6c/hal_isp.c) ── */
 
@@ -278,6 +285,10 @@ static int hal_init(void *ctx, const rss_multi_sensor_config_t *cfg)
         goto fail_modules;
     if ((ret = i6c_venc_load(&st->venc)) != RSS_OK)
         goto fail_modules;
+    if (!st->venc.set_rc_param || !st->venc.get_rc_param || !st->venc.set_superfrm ||
+        !st->venc.get_superfrm || !st->venc.set_rc_prio || !st->venc.get_rc_prio)
+        HAL_LOG_INFO("infinity6c: no RcParam/SuperFrameCfg/RcPriority calls in libmi_venc.so; "
+                     "the encoder's rate-control extras answer not supported");
 #endif
 
     /*
@@ -705,6 +716,21 @@ static const rss_hal_ops_t g_ops = {
     .enc_set_gop = hal_enc_set_gop,
     .enc_set_fps = hal_enc_set_fps,
     .enc_query = hal_enc_query,
+
+    /*
+     * The rate-control extras: QP bounds (frame, and I-frame apart), the I/P
+     * delta, the fixed QP, the I/P frame-size cap and super frames, through
+     * MI_VENC_SetRcParam, SetSuperFrameCfg and SetRcPriority. hal_encoder.c has
+     * the table of what each does per mode. qp_pb_delta, max_psnr,
+     * rc_options and gop_mode stay NULL: no B frames, and no MI counterpart.
+     */
+    .enc_set_qp = hal_enc_set_qp,
+    .enc_set_qp_bounds = hal_enc_set_qp_bounds,
+    .enc_set_qp_ip_delta = hal_enc_set_qp_ip_delta,
+    .enc_set_qp_bounds_per_frame = hal_enc_set_qp_bounds_per_frame,
+    .enc_set_max_pic_size = hal_enc_set_max_pic_size,
+    .enc_set_super_frame = hal_enc_set_super_frame,
+    .enc_get_super_frame = hal_enc_get_super_frame,
 
     .isp_get_exposure = hal_isp_get_exposure,
     .isp_get_sensor_attr = hal_isp_get_sensor_attr,
