@@ -19,9 +19,10 @@
  * channel's parameter block, set with MI_ISP_SetChnParam. That block is written
  * whole, so they are read-modify-written rather than assigned -- and it is only
  * writable while the channel is being created. A running channel refuses it
- * (-1610121208, measured), so these three are start-up settings on this part,
- * which is why they are held in the state for i6c_isp_bringup rather than
- * queued like the tuning values.
+ * (-1610121208, measured), so on the ISP path these are start-up settings,
+ * held for i6c_isp_bringup rather than queued like the tuning values.
+ * RSS_I6C_ORIENT_AT=sensor is the exception: a live flip goes to
+ * MI_SNR_SetOrien, which takes it while the pipeline runs.
  *
  * Each is queried per (device, channel), and the device index carries the SoC id
  * in its high halfword, so I6C_DEV_ID composes it as elsewhere.
@@ -2390,12 +2391,21 @@ int hal_isp_get_running_mode(void *ctx, rss_isp_mode_t *mode)
  * internally), so a blind write would put this file's last idea of every other
  * field back over it.
  *
- * Orientation lives here rather than on the sensor deliberately. MI_SNR_SetOrien
+ * Orientation lives here rather than on the sensor by default. MI_SNR_SetOrien
  * only stores the value and sets a dirty flag, leaving the AE's frame notification
  * to write the register -- so it lands on the next notification if 3A is running
  * and sits pending if it is not, and MI_SNR_GetOrien cannot say which, because the
  * vendor driver answers from its static mode table rather than the live value.
- * i6c_snr_bringup leaves the sensor unflipped for that reason.
+ * i6c_snr_select leaves the sensor unflipped for that reason.
+ *
+ * A board can ask for the sensor instead with RSS_I6C_ORIENT_AT=sensor (`isp`, or the
+ * variable unset, is the ISP channel; any other value warns and means the ISP). The Tapo C120
+ * does: its module is mounted upside down, and a vertical flip in the ISP channel
+ * oopses the vendor MI module on that 64 MB board, while the sensor's own mirror
+ * and flip cost no memory and are what its OEM firmware uses. The ISP channel's
+ * fields then stay zero, the request is written to the sensor at bring-up in
+ * place of 0,0, and a live request goes to MI_SNR_SetOrien -- which, unlike the
+ * ISP channel, takes a change while the pipeline runs.
  *
  * The block also carries `rotate`, and it is not used from here -- nothing in
  * this backend turns a picture. The scaler cannot on this family, so there is no
@@ -2421,6 +2431,25 @@ static int i6c_isp_chn_param(infinity6c_state_t *st, mi3_isp_chn_param_t *para)
     return RSS_OK;
 }
 
+bool i6c_orient_at_sensor(void)
+{
+    static int at_sensor = -1;
+
+    if (at_sensor < 0) {
+        const char *s = getenv("RSS_I6C_ORIENT_AT");
+
+        if (s && strcmp(s, "sensor") == 0) {
+            at_sensor = 1;
+            HAL_LOG_INFO("isp: orientation at the sensor (RSS_I6C_ORIENT_AT=sensor)");
+        } else {
+            at_sensor = 0;
+            if (s && strcmp(s, "isp") != 0)
+                HAL_LOG_WARN("isp: RSS_I6C_ORIENT_AT=%s is not isp or sensor -- using isp", s);
+        }
+    }
+    return at_sensor == 1;
+}
+
 /*
  * Send the block with orientation and 3DNR as the state asks for them.
  *
@@ -2430,12 +2459,13 @@ static int i6c_isp_chn_param(infinity6c_state_t *st, mi3_isp_chn_param_t *para)
  * channel is. i6c_isp_bringup fills the block from the same three fields, so a
  * request made early lands then instead of being lost.
  *
- * Which turns out to be the only way any of it lands: a running channel refuses
- * the write. That makes the early path the working one and a live `raptorctl rvd
- * set-hflip` the one that cannot be honoured -- so the failure explains itself
- * rather than returning a bare error, and the request is rolled back rather than
- * held for a later rebuild, since a command that reports failure and then quietly
- * takes effect minutes later is worse than one that simply fails.
+ * On the ISP path this is the only way a flip lands: a running channel refuses
+ * the write. A live `raptorctl rvd set-hflip` cannot be honoured there, so the
+ * failure explains itself rather than returning a bare error, and the request is
+ * rolled back rather than held for a later rebuild, since a command that reports
+ * failure and then quietly takes effect minutes later is worse than one that
+ * simply fails. RSS_I6C_ORIENT_AT=sensor does not come through here: a live flip
+ * on that path is MI_SNR_SetOrien.
  */
 static int i6c_isp_apply_chn_param(infinity6c_state_t *st)
 {
@@ -2484,6 +2514,31 @@ static int i6c_isp_apply_chn_param(infinity6c_state_t *st)
     return RSS_OK;
 }
 
+/*
+ * Apply the orientation the state asks for, wherever this board takes it. At the
+ * sensor, a request made before bring-up is held (i6c_snr_select writes it), and
+ * one made after goes to MI_SNR_SetOrien, which lands on the AE's next frame.
+ */
+static int i6c_orient_apply(infinity6c_state_t *st)
+{
+    int ret;
+
+    if (!i6c_orient_at_sensor())
+        return i6c_isp_apply_chn_param(st);
+    if (!st->pipeline_up)
+        return RSS_OK;
+
+    ret = st->snr.set_orien(I6C_DEV_ID(I6C_SNR_PAD), (unsigned char)(st->isp_mirror_req ? 1 : 0),
+                            (unsigned char)(st->isp_flip_req ? 1 : 0));
+    if (ret) {
+        HAL_LOG_WARN("isp: MI_SNR_SetOrien(mirror=%d flip=%d) failed: %d", st->isp_mirror_req,
+                     st->isp_flip_req, ret);
+        return RSS_ERR_IO;
+    }
+    HAL_LOG_DBG("isp: sensor mirror=%d flip=%d", st->isp_mirror_req, st->isp_flip_req);
+    return RSS_OK;
+}
+
 int hal_isp_set_hflip(void *ctx, int enable)
 {
     rss_hal_ctx_t *c = (rss_hal_ctx_t *)ctx;
@@ -2496,7 +2551,7 @@ int hal_isp_set_hflip(void *ctx, int enable)
 
     prev = st->isp_mirror_req;
     st->isp_mirror_req = enable ? 1 : 0;
-    ret = i6c_isp_apply_chn_param(st);
+    ret = i6c_orient_apply(st);
     if (ret != RSS_OK)
         st->isp_mirror_req = prev;
     else
@@ -2517,7 +2572,7 @@ int hal_isp_set_vflip(void *ctx, int enable)
 
     prev = st->isp_flip_req;
     st->isp_flip_req = enable ? 1 : 0;
-    ret = i6c_isp_apply_chn_param(st);
+    ret = i6c_orient_apply(st);
     if (ret != RSS_OK)
         st->isp_flip_req = prev;
     else
@@ -2539,9 +2594,10 @@ int hal_isp_get_hvflip(void *ctx, int *hflip, int *vflip)
      * The hardware when there is any, the request otherwise. Asking is worth the
      * round trip rather than answering from the shadow throughout: the driver can
      * refuse an orientation -- its flip and rotate predicates are gated on the
-     * 3DNR level -- and a shadow cannot tell that it did.
+     * 3DNR level -- and a shadow cannot tell that it did. At the sensor there is
+     * nothing to ask: MI_SNR_GetOrien answers from the mode table.
      */
-    if (i6c_isp_chn_param(st, &para) == RSS_OK) {
+    if (!i6c_orient_at_sensor() && i6c_isp_chn_param(st, &para) == RSS_OK) {
         st->isp_mirror_req = para.mirror ? 1 : 0;
         st->isp_flip_req = para.flip ? 1 : 0;
     }
