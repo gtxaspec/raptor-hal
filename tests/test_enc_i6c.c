@@ -212,9 +212,123 @@ static int fake_destroy_dev(unsigned int device)
     return 0;
 }
 
+/*
+ * What the driver holds per channel, and how often each rate-control call came. attr and rcp are
+ * the last ones sent. live is what the encoder runs with, which GetRcParam reports and which
+ * takes them only with the next frame (next_frame): the attribute first, whose VBR and AVBR
+ * bounds set the I-frame pair too, then RcParam. GetRcParam loses the two size caps in CBR.
+ */
+static struct {
+    mi3_venc_chn_attr_t attr;
+    mi3_venc_rc_param_t rcp;
+    i6c_rc_fields live;
+    bool attr_new, rcp_new;
+    mi3_venc_super_frame_cfg_t sf;
+    uint32_t prio;
+} g_drv[3];
+static int g_rcp_sets, g_sf_sets, g_prio_sets;
+static int g_rcp_ret, g_rcp_get_ret, g_sf_ret, g_prio_ret;
+static int g_rcp_fail_next; /* refuse this many SetRcParam, then take them */
+
+static void next_frame(unsigned int chn)
+{
+    mi3_venc_rc_t *rate = &g_drv[chn].attr.rc_attr;
+    i6c_rc_arm arm = i6c_rc_arm_of(rate->rc_mode);
+
+    if (g_drv[chn].attr_new && arm == I6C_RC_ARM_VBR) {
+        g_drv[chn].live.min_iqp = (int)rate->attr_h264_vbr.min_qp;
+        g_drv[chn].live.max_iqp = (int)rate->attr_h264_vbr.max_qp;
+    } else if (g_drv[chn].attr_new && arm == I6C_RC_ARM_AVBR) {
+        g_drv[chn].live.min_iqp = (int)rate->attr_h264_avbr.min_qp;
+        g_drv[chn].live.max_iqp = (int)rate->attr_h264_avbr.max_qp;
+    }
+    if (g_drv[chn].rcp_new)
+        i6c_rc_decode(arm, &g_drv[chn].rcp, &g_drv[chn].live);
+    g_drv[chn].attr_new = g_drv[chn].rcp_new = false;
+}
+
+static int fake_get_chn_attr(uint32_t dev, uint32_t chn, mi3_venc_chn_attr_t *attr)
+{
+    (void)dev;
+    *attr = g_drv[chn].attr;
+    return 0;
+}
+
+static int fake_set_chn_attr(uint32_t dev, uint32_t chn, mi3_venc_chn_attr_t *attr)
+{
+    (void)dev;
+    g_drv[chn].attr = *attr;
+    g_drv[chn].attr_new = true;
+    return 0;
+}
+
+static int fake_get_rc_param(uint32_t dev, uint32_t chn, mi3_venc_rc_param_t *param)
+{
+    (void)dev;
+    if (g_rcp_get_ret)
+        return g_rcp_get_ret;
+    i6c_rc_encode(i6c_rc_arm_of(g_drv[chn].attr.rc_attr.rc_mode), &g_drv[chn].live, param);
+    if (g_drv[chn].attr.rc_attr.rc_mode == MI3_VENC_RC_MODE_H264CBR) {
+        param->param_h264_cbr.max_i_size = 0;
+        param->param_h264_cbr.max_p_size = 0;
+    }
+    return 0;
+}
+
+static int fake_set_rc_param(uint32_t dev, uint32_t chn, mi3_venc_rc_param_t *param)
+{
+    (void)dev;
+    g_rcp_sets++;
+    if (g_rcp_ret)
+        return g_rcp_ret;
+    if (g_rcp_fail_next && g_rcp_fail_next--)
+        return -1;
+    g_drv[chn].rcp = *param;
+    g_drv[chn].rcp_new = true;
+    return 0;
+}
+
+static int fake_set_superfrm(uint32_t dev, uint32_t chn, mi3_venc_super_frame_cfg_t *cfg)
+{
+    (void)dev;
+    g_sf_sets++;
+    if (g_sf_ret)
+        return g_sf_ret;
+    g_drv[chn].sf = *cfg;
+    return 0;
+}
+
+static int fake_get_superfrm(uint32_t dev, uint32_t chn, mi3_venc_super_frame_cfg_t *cfg)
+{
+    (void)dev;
+    *cfg = g_drv[chn].sf;
+    return 0;
+}
+
+static int fake_set_rc_prio(uint32_t dev, uint32_t chn, uint32_t *prio)
+{
+    (void)dev;
+    g_prio_sets++;
+    if (g_prio_ret)
+        return g_prio_ret;
+    g_drv[chn].prio = *prio;
+    return 0;
+}
+
+static int fake_get_rc_prio(uint32_t dev, uint32_t chn, uint32_t *prio)
+{
+    (void)dev;
+    *prio = g_drv[chn].prio;
+    return 0;
+}
+
 static int fake_create_chn(unsigned int device, unsigned int channel, mi3_venc_chn_attr_t *config)
 {
-    (void)config;
+    memset(&g_drv[channel], 0, sizeof(g_drv[channel]));
+    g_drv[channel].attr = *config;
+    g_drv[channel].live.min_qp = g_drv[channel].live.min_iqp = 12;
+    g_drv[channel].live.max_qp = g_drv[channel].live.max_iqp = 48;
+    g_drv[channel].attr_new = true;
     trace("create_chn(%u,%u)", device, channel);
     return 0;
 }
@@ -326,6 +440,14 @@ static void reset(infinity6c_state_t *st, rss_hal_ctx_t *ctx)
     st->venc.start_recv = fake_start_recv;
     st->venc.stop_recv = fake_stop_recv;
     st->venc.close_fd = fake_close_fd;
+    st->venc.get_chn_attr = fake_get_chn_attr;
+    st->venc.set_chn_attr = fake_set_chn_attr;
+    st->venc.get_rc_param = fake_get_rc_param;
+    st->venc.set_rc_param = fake_set_rc_param;
+    st->venc.set_superfrm = fake_set_superfrm;
+    st->venc.get_superfrm = fake_get_superfrm;
+    st->venc.set_rc_prio = fake_set_rc_prio;
+    st->venc.get_rc_prio = fake_get_rc_prio;
     st->sys.bind_ext = fake_bind_ext;
     st->sys.unbind = fake_unbind;
     st->sys.config_pool = fake_config_pool;
@@ -333,6 +455,9 @@ static void reset(infinity6c_state_t *st, rss_hal_ctx_t *ctx)
     g_bind_ret = 0;
     g_refuse_cascade = 0;
     g_binds = 0;
+    memset(g_drv, 0, sizeof(g_drv));
+    g_rcp_sets = g_sf_sets = g_prio_sets = 0;
+    g_rcp_ret = g_rcp_get_ret = g_sf_ret = g_prio_ret = g_rcp_fail_next = 0;
     trace_reset();
     log_reset();
 }
@@ -720,6 +845,461 @@ static void test_qp_bounds_are_not_inverted(void)
     }
 }
 
+/*
+ * RSS_I6C_VENC_SIZE_UNIT_BITS, read by name once per context: unset is the bytes the
+ * driver was measured to count; a value in range replaces it and is logged; the
+ * name before RSS_I6C_ is not read; a value out of range warns and keeps 8.
+ */
+static uint32_t size_unit_bits_with(const char *name, const char *val)
+{
+    static infinity6c_state_t st;
+
+    memset(&st, 0, sizeof(st));
+    unsetenv("RSS_I6C_VENC_SIZE_UNIT_BITS");
+    unsetenv("RSS_VENC_SIZE_UNIT_BITS");
+    if (name)
+        setenv(name, val, 1);
+    log_reset();
+    return i6c_enc_size_unit_bits(&st);
+}
+
+static void test_the_size_unit_comes_from_its_variable(void)
+{
+    CHECK(size_unit_bits_with(NULL, NULL) == 8, "unset: want 8");
+    CHECK(size_unit_bits_with("RSS_I6C_VENC_SIZE_UNIT_BITS", "16") == 16, "16: want 16");
+    CHECK(strstr(g_log, "max picture size in units of 16 bits") != NULL, "not logged:\n%s", g_log);
+    CHECK(size_unit_bits_with("RSS_VENC_SIZE_UNIT_BITS", "16") == 8, "old name read");
+    CHECK(size_unit_bits_with("RSS_I6C_VENC_SIZE_UNIT_BITS", "0") == 8, "0: want 8");
+    CHECK(strstr(g_log, "RSS_I6C_VENC_SIZE_UNIT_BITS=0 ignored") != NULL, "no warning:\n%s", g_log);
+    CHECK(size_unit_bits_with("RSS_I6C_VENC_SIZE_UNIT_BITS", "65537") == 8, "65537: want 8");
+    CHECK(size_unit_bits_with("RSS_I6C_VENC_SIZE_UNIT_BITS", " 16") == 8, "a leading space taken");
+    CHECK(size_unit_bits_with("RSS_I6C_VENC_SIZE_UNIT_BITS", "+16") == 8, "a sign taken");
+    unsetenv("RSS_I6C_VENC_SIZE_UNIT_BITS");
+    unsetenv("RSS_VENC_SIZE_UNIT_BITS");
+}
+
+/* ================================================================
+ * THE RATE-CONTROL EXTRAS THROUGH THE OPS
+ * ================================================================ */
+
+#define CBR_OF(chn) (&g_drv[chn].rcp.param_h264_cbr)
+#define VBR_OF(chn) (&g_drv[chn].rcp.param_h264_vbr)
+#define AVBR_OF(chn) (&g_drv[chn].rcp.param_h264_avbr)
+
+/* A config as rvd sends it with none of the QP keys set. */
+static rss_video_config_t rc_cfg(rss_rc_mode_t mode)
+{
+    rss_video_config_t cfg = video_cfg(1920, 1080);
+
+    cfg.codec = RSS_CODEC_H264;
+    cfg.rc_mode = mode;
+    cfg.init_qp = cfg.min_qp = cfg.max_qp = cfg.ip_delta = -1;
+    return cfg;
+}
+
+static void rc_bring_up(rss_hal_ctx_t *ctx, infinity6c_state_t *st, rss_rc_mode_t mode)
+{
+    rss_video_config_t cfg = rc_cfg(mode);
+
+    reset(st, ctx);
+    CHECK(hal_enc_create_channel(ctx, 0, &cfg) == RSS_OK, "mode %d: create failed", (int)mode);
+}
+
+/* Nothing asked: no RcParam, super-frame or priority call on any path that rewrites the rate. */
+static void test_a_channel_nobody_configured_gets_no_new_call(void)
+{
+    static const rss_rc_mode_t modes[] = {RSS_RC_CBR, RSS_RC_VBR, RSS_RC_CAPPED_VBR, RSS_RC_FIXQP};
+    infinity6c_state_t st;
+    rss_hal_ctx_t ctx;
+    size_t i;
+
+    for (i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+        rc_bring_up(&ctx, &st, modes[i]);
+        CHECK(hal_enc_set_bitrate(&ctx, 0, 3000000) == RSS_OK, "bitrate");
+        CHECK(hal_enc_set_gop(&ctx, 0, 25) == RSS_OK, "gop");
+        CHECK(hal_enc_set_fps(&ctx, 0, 20, 1) == RSS_OK, "fps");
+        CHECK(hal_enc_set_rc_mode(&ctx, 0, RSS_RC_CBR, 0) == RSS_OK, "mode");
+        CHECK(g_rcp_sets + g_sf_sets + g_prio_sets == 0, "mode %d: %d RcParam %d super %d prio",
+              (int)modes[i], g_rcp_sets, g_sf_sets, g_prio_sets);
+    }
+}
+
+/* CBR's config bounds have no other home than RcParam, so they are pushed at create. */
+static void test_cbr_config_bounds_are_pushed_at_create(void)
+{
+    infinity6c_state_t st;
+    rss_hal_ctx_t ctx;
+    rss_video_config_t cfg = rc_cfg(RSS_RC_CBR);
+
+    reset(&st, &ctx);
+    cfg.min_qp = 22;
+    cfg.max_qp = 44;
+    CHECK(hal_enc_create_channel(&ctx, 0, &cfg) == RSS_OK, "create failed");
+    CHECK(CBR_OF(0)->min_qp == 22 && CBR_OF(0)->max_qp == 44, "MinQp %u MaxQp %u",
+          CBR_OF(0)->min_qp, CBR_OF(0)->max_qp);
+}
+
+/* Each op reaches the field it names, and the ones before it stay. */
+static void test_each_op_reaches_its_field(void)
+{
+    infinity6c_state_t st;
+    rss_hal_ctx_t ctx;
+
+    rc_bring_up(&ctx, &st, RSS_RC_CBR);
+    CHECK(hal_enc_set_qp_bounds(&ctx, 0, 20, 44) == RSS_OK, "bounds");
+    CHECK(CBR_OF(0)->min_qp == 20 && CBR_OF(0)->max_qp == 44, "MinQp %u MaxQp %u",
+          CBR_OF(0)->min_qp, CBR_OF(0)->max_qp);
+    CHECK(strstr(g_log, "swapped") == NULL, "a pair the right way round was swapped:\n%s", g_log);
+    CHECK(hal_enc_set_qp_bounds_per_frame(&ctx, 0, 22, 46, 21, 45) == RSS_OK, "per frame");
+    CHECK(CBR_OF(0)->min_i_qp == 22 && CBR_OF(0)->max_i_qp == 46, "MinIQp %u MaxIQp %u",
+          CBR_OF(0)->min_i_qp, CBR_OF(0)->max_i_qp);
+    CHECK(CBR_OF(0)->min_qp == 21 && CBR_OF(0)->max_qp == 45, "MinQp %u MaxQp %u",
+          CBR_OF(0)->min_qp, CBR_OF(0)->max_qp);
+    CHECK(hal_enc_set_qp_ip_delta(&ctx, 0, -6) == RSS_OK, "delta");
+    CHECK(CBR_OF(0)->ip_qp_delta == -6, "delta %d", CBR_OF(0)->ip_qp_delta);
+    CHECK(hal_enc_set_max_pic_size(&ctx, 0, 1200, 400) == RSS_OK, "size");
+    CHECK(CBR_OF(0)->max_i_size == 150000 && CBR_OF(0)->max_p_size == 50000, "MaxI %u MaxP %u",
+          CBR_OF(0)->max_i_size, CBR_OF(0)->max_p_size);
+    CHECK(CBR_OF(0)->ip_qp_delta == -6 && CBR_OF(0)->min_i_qp == 22, "an earlier op was lost");
+
+    /* VBR's frame bounds are in the channel attribute, the I-frame pair nested in RcParam. */
+    rc_bring_up(&ctx, &st, RSS_RC_VBR);
+    CHECK(hal_enc_set_qp_bounds_per_frame(&ctx, 0, 10, 50, 24, 40) == RSS_OK, "per frame, VBR");
+    CHECK(g_drv[0].attr.rc_attr.attr_h264_vbr.min_qp == 24 &&
+              g_drv[0].attr.rc_attr.attr_h264_vbr.max_qp == 40,
+          "attribute MinQp %u MaxQp %u", g_drv[0].attr.rc_attr.attr_h264_vbr.min_qp,
+          g_drv[0].attr.rc_attr.attr_h264_vbr.max_qp);
+    CHECK(VBR_OF(0)->min_i_qp == 24 && VBR_OF(0)->max_i_qp == 40, "MinIQp %u MaxIQp %u",
+          VBR_OF(0)->min_i_qp, VBR_OF(0)->max_i_qp);
+
+    /* Fixed QP has no RcParam: the pair is in the attribute, I = P - delta. */
+    rc_bring_up(&ctx, &st, RSS_RC_FIXQP);
+    CHECK(hal_enc_set_qp(&ctx, 0, 32) == RSS_OK, "qp");
+    CHECK(hal_enc_set_qp_ip_delta(&ctx, 0, -4) == RSS_OK, "delta, fixed QP");
+    CHECK(g_drv[0].attr.rc_attr.attr_h264_fix_qp.p_qp == 32 &&
+              g_drv[0].attr.rc_attr.attr_h264_fix_qp.i_qp == 36,
+          "fixed QP I %u P %u, want 36 32", g_drv[0].attr.rc_attr.attr_h264_fix_qp.i_qp,
+          g_drv[0].attr.rc_attr.attr_h264_fix_qp.p_qp);
+    CHECK(g_rcp_sets == 0, "fixed QP sent RcParam %d times", g_rcp_sets);
+}
+
+/*
+ * set-qp-bounds bounds the I frames as well, in every mode, however stale the driver's own I pair
+ * is when it is read; bounds of their own from set-qp-bounds-per-frame outlast it.
+ */
+static void test_frame_bounds_hold_the_i_frames_too(void)
+{
+    static const rss_rc_mode_t modes[] = {RSS_RC_CBR, RSS_RC_VBR, RSS_RC_CAPPED_VBR};
+    infinity6c_state_t st;
+    rss_hal_ctx_t ctx;
+    size_t i;
+
+#define LIVE_I(lo, hi, what)                                                                       \
+    do {                                                                                           \
+        next_frame(0);                                                                             \
+        CHECK(g_drv[0].live.min_iqp == (lo) && g_drv[0].live.max_iqp == (hi),                      \
+              what ": I QP %d..%d, want %d..%d", g_drv[0].live.min_iqp, g_drv[0].live.max_iqp, lo, \
+              hi);                                                                                 \
+    } while (0)
+
+    for (i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+        rc_bring_up(&ctx, &st, modes[i]);
+        next_frame(0);
+        CHECK(hal_enc_set_qp_bounds(&ctx, 0, 30, 40) == RSS_OK, "bounds");
+        /* VBR's and AVBR's frame pair is in the channel attribute at once. */
+        if (modes[i] == RSS_RC_VBR)
+            CHECK(g_drv[0].attr.rc_attr.attr_h264_vbr.min_qp == 30 &&
+                      g_drv[0].attr.rc_attr.attr_h264_vbr.max_qp == 40,
+                  "VBR attribute without the frame pair");
+        if (modes[i] == RSS_RC_CAPPED_VBR)
+            CHECK(g_drv[0].attr.rc_attr.attr_h264_avbr.min_qp == 30 &&
+                      g_drv[0].attr.rc_attr.attr_h264_avbr.max_qp == 40,
+                  "AVBR attribute without the frame pair");
+        LIVE_I(30, 40, "set-qp-bounds");
+        CHECK(hal_enc_set_qp_bounds_per_frame(&ctx, 0, 32, 36, 28, 44) == RSS_OK, "per frame");
+        LIVE_I(32, 36, "set-qp-bounds-per-frame");
+        CHECK(hal_enc_set_qp_bounds(&ctx, 0, 26, 42) == RSS_OK, "bounds again");
+        LIVE_I(32, 36, "I bounds of their own");
+        CHECK(hal_enc_set_qp_bounds_per_frame(&ctx, 0, -1, -1, 30, 40) == RSS_OK, "I released");
+        LIVE_I(30, 40, "I bounds released");
+        CHECK(hal_enc_set_qp_bounds(&ctx, 0, 26, 42) == RSS_OK, "bounds after the release");
+        LIVE_I(26, 42, "frame bounds hold the I frames again");
+    }
+
+    /* A size cap alone leaves the I pair where the mode puts it, across a mode change too. */
+    rc_bring_up(&ctx, &st, RSS_RC_CBR);
+    CHECK(hal_enc_set_max_pic_size(&ctx, 0, 1200, 0) == RSS_OK, "size");
+    LIVE_I(12, 48, "CBR with a size cap");
+    CHECK(hal_enc_set_rc_mode(&ctx, 0, RSS_RC_VBR, 0) == RSS_OK, "to VBR");
+    LIVE_I(20, 48, "then VBR");
+#undef LIVE_I
+}
+
+/* A config with the pair the wrong way round: swapped for the I frames as for the rest. */
+static void test_an_inverted_config_pair_is_swapped_for_both(void)
+{
+    infinity6c_state_t st;
+    rss_hal_ctx_t ctx;
+    rss_video_config_t cfg = rc_cfg(RSS_RC_CBR);
+
+    reset(&st, &ctx);
+    cfg.min_qp = 40;
+    cfg.max_qp = 24;
+    CHECK(hal_enc_create_channel(&ctx, 0, &cfg) == RSS_OK, "create failed");
+    CHECK(CBR_OF(0)->min_qp == 24 && CBR_OF(0)->max_qp == 40 && CBR_OF(0)->min_i_qp == 24 &&
+              CBR_OF(0)->max_i_qp == 40,
+          "%u..%u, I %u..%u", CBR_OF(0)->min_qp, CBR_OF(0)->max_qp, CBR_OF(0)->min_i_qp,
+          CBR_OF(0)->max_i_qp);
+}
+
+/* The record follows a mode change and a re-create; the full teardown clears it. */
+static void test_the_record_outlives_a_mode_change_and_a_recreate(void)
+{
+    infinity6c_state_t st;
+    rss_hal_ctx_t ctx;
+    rss_video_config_t cfg = rc_cfg(RSS_RC_CBR);
+
+    rc_bring_up(&ctx, &st, RSS_RC_CBR);
+    CHECK(hal_enc_set_qp_bounds(&ctx, 0, 22, 44) == RSS_OK, "bounds");
+    CHECK(hal_enc_set_qp_ip_delta(&ctx, 0, -6) == RSS_OK, "delta");
+    CHECK(hal_enc_set_max_pic_size(&ctx, 0, 1200, 400) == RSS_OK, "size");
+
+    CHECK(hal_enc_set_rc_mode(&ctx, 0, RSS_RC_VBR, 0) == RSS_OK, "to VBR");
+    CHECK(VBR_OF(0)->ip_qp_delta == -6 && VBR_OF(0)->max_i_size == 150000 &&
+              g_drv[0].attr.rc_attr.attr_h264_vbr.min_qp == 22,
+          "VBR: delta %d MaxI %u MinQp %u", VBR_OF(0)->ip_qp_delta, VBR_OF(0)->max_i_size,
+          g_drv[0].attr.rc_attr.attr_h264_vbr.min_qp);
+    CHECK(hal_enc_set_rc_mode(&ctx, 0, RSS_RC_CAPPED_VBR, 0) == RSS_OK, "to AVBR");
+    CHECK(AVBR_OF(0)->ip_qp_delta == -6 && AVBR_OF(0)->max_i_size == 150000 &&
+              AVBR_OF(0)->max_p_size == 50000 && g_drv[0].attr.rc_attr.attr_h264_avbr.max_qp == 44,
+          "AVBR: delta %d MaxI %u MaxP %u MaxQp %u", AVBR_OF(0)->ip_qp_delta,
+          AVBR_OF(0)->max_i_size, AVBR_OF(0)->max_p_size,
+          g_drv[0].attr.rc_attr.attr_h264_avbr.max_qp);
+
+    CHECK(hal_enc_destroy_channel(&ctx, 0) == RSS_OK, "destroy");
+    CHECK(hal_enc_create_channel(&ctx, 0, &cfg) == RSS_OK, "re-create");
+    CHECK(CBR_OF(0)->min_qp == 22 && CBR_OF(0)->max_qp == 44 && CBR_OF(0)->ip_qp_delta == -6 &&
+              CBR_OF(0)->max_i_size == 150000,
+          "re-created: MinQp %u MaxQp %u delta %d MaxI %u", CBR_OF(0)->min_qp, CBR_OF(0)->max_qp,
+          CBR_OF(0)->ip_qp_delta, CBR_OF(0)->max_i_size);
+    CHECK(strstr(g_log, "swapped") == NULL, "the record held the pair inverted:\n%s", g_log);
+
+    i6c_teardown_all(&st);
+    g_rcp_sets = 0;
+    CHECK(hal_enc_create_channel(&ctx, 0, &cfg) == RSS_OK, "create after the teardown");
+    CHECK(g_rcp_sets == 0, "a torn-down channel kept its record");
+}
+
+/* A refused op says so, NOT_SUPPORT apart, and does not come back at the next reapply. */
+static void test_a_refused_op_leaves_no_trace(void)
+{
+    infinity6c_state_t st;
+    rss_hal_ctx_t ctx;
+
+    rc_bring_up(&ctx, &st, RSS_RC_CBR);
+    g_rcp_ret = -1;
+    CHECK(hal_enc_set_max_pic_size(&ctx, 0, 1200, 400) == RSS_ERR_IO, "want an I/O error");
+    g_rcp_ret = (int)0xa0022008u;
+    CHECK(hal_enc_set_qp_ip_delta(&ctx, 0, -6) == RSS_ERR_NOTSUP, "want not supported");
+    g_rcp_ret = 0;
+    g_rcp_sets = 0;
+    CHECK(hal_enc_set_bitrate(&ctx, 0, 3000000) == RSS_OK, "bitrate");
+    CHECK(g_rcp_sets == 0, "a refused op was pushed again");
+
+    /* VBR writes the attribute first, so a refused RcParam has to put that back too. */
+    rc_bring_up(&ctx, &st, RSS_RC_VBR);
+    g_rcp_ret = -1;
+    CHECK(hal_enc_set_qp_bounds(&ctx, 0, 24, 40) == RSS_ERR_IO, "want an I/O error");
+    CHECK(g_drv[0].attr.rc_attr.attr_h264_vbr.min_qp == 20 &&
+              g_drv[0].attr.rc_attr.attr_h264_vbr.max_qp == 48,
+          "attribute left at %u..%u", g_drv[0].attr.rc_attr.attr_h264_vbr.min_qp,
+          g_drv[0].attr.rc_attr.attr_h264_vbr.max_qp);
+    g_rcp_ret = 0;
+
+    g_rcp_sets = 0;
+    CHECK(hal_enc_set_qp_bounds(&ctx, 0, 40, 24) == RSS_ERR_INVAL, "an inverted pair");
+    CHECK(hal_enc_set_qp_bounds_per_frame(&ctx, 0, 20, 40, 40, 24) == RSS_ERR_INVAL,
+          "an inverted P pair");
+    CHECK(hal_enc_set_qp_ip_delta(&ctx, 1, 2) == RSS_ERR_INVAL, "a channel not created");
+    CHECK(g_rcp_sets == 0, "a refused argument reached the driver");
+}
+
+/* A refused RcParam after the attribute: the I bounds asked for before are sent again. */
+static void test_a_refused_op_leaves_the_earlier_i_bounds(void)
+{
+    infinity6c_state_t st;
+    rss_hal_ctx_t ctx;
+
+    rc_bring_up(&ctx, &st, RSS_RC_VBR);
+    CHECK(hal_enc_set_qp_bounds_per_frame(&ctx, 0, 30, 34, 24, 40) == RSS_OK, "per frame");
+    next_frame(0);
+    g_rcp_fail_next = 1;
+    CHECK(hal_enc_set_qp_bounds(&ctx, 0, 26, 44) == RSS_ERR_IO, "want an I/O error");
+    next_frame(0);
+    CHECK(g_drv[0].live.min_iqp == 30 && g_drv[0].live.max_iqp == 34, "I QP left at %d..%d",
+          g_drv[0].live.min_iqp, g_drv[0].live.max_iqp);
+}
+
+/* A clamp is said once per channel, refused or not. */
+static void test_a_refused_op_does_not_warn_twice(void)
+{
+    infinity6c_state_t st;
+    rss_hal_ctx_t ctx;
+
+    rc_bring_up(&ctx, &st, RSS_RC_CBR);
+    g_rcp_ret = -1;
+    CHECK(hal_enc_set_qp_ip_delta(&ctx, 0, -20) == RSS_ERR_IO, "want an I/O error");
+    CHECK(strstr(g_log, "was clamped") != NULL, "no warning:\n%s", g_log);
+    log_reset();
+    CHECK(hal_enc_set_qp_ip_delta(&ctx, 0, -20) == RSS_ERR_IO, "want an I/O error");
+    CHECK(strstr(g_log, "was clamped") == NULL, "said twice:\n%s", g_log);
+}
+
+/* A failed GetRcParam sends nothing: there is no base to send back. */
+static void test_a_failed_read_back_sends_nothing(void)
+{
+    infinity6c_state_t st;
+    rss_hal_ctx_t ctx;
+
+    rc_bring_up(&ctx, &st, RSS_RC_CBR);
+    g_rcp_get_ret = -1;
+    CHECK(hal_enc_set_max_pic_size(&ctx, 0, 1200, 400) == RSS_ERR_IO, "want an I/O error");
+    CHECK(g_rcp_sets == 0, "RcParam sent %d times", g_rcp_sets);
+}
+
+/* A libmi_venc.so without the six calls: the channel still comes up, and the ops say so. */
+static void test_a_library_without_the_calls(void)
+{
+    static const rss_super_frame_cfg_t drop = {.mode = RSS_SUPERFRM_DISCARD, .i_bits_thr = 1};
+    infinity6c_state_t st;
+    rss_hal_ctx_t ctx;
+    rss_super_frame_cfg_t got;
+    rss_video_config_t cfg = rc_cfg(RSS_RC_CBR);
+
+    reset(&st, &ctx);
+    st.venc.get_rc_param = NULL;
+    st.venc.set_rc_param = NULL;
+    st.venc.get_superfrm = NULL;
+    st.venc.set_superfrm = NULL;
+    st.venc.get_rc_prio = NULL;
+    st.venc.set_rc_prio = NULL;
+    cfg.min_qp = 22;
+    CHECK(hal_enc_create_channel(&ctx, 0, &cfg) == RSS_OK, "create failed");
+    CHECK(strstr(g_log, "has no MI_VENC_Get/SetRcParam") != NULL, "not said:\n%s", g_log);
+    CHECK(hal_enc_set_qp_bounds(&ctx, 0, 20, 40) == RSS_ERR_NOTSUP, "bounds");
+    CHECK(hal_enc_set_super_frame(&ctx, 0, &drop) == RSS_ERR_NOTSUP, "set super frame");
+    CHECK(hal_enc_get_super_frame(&ctx, 0, &got) == RSS_ERR_NOTSUP, "get super frame");
+}
+
+/* enc-set qp -1 goes back to init_qp. */
+static void test_a_released_qp_is_init_qp(void)
+{
+    infinity6c_state_t st;
+    rss_hal_ctx_t ctx;
+    rss_video_config_t cfg = rc_cfg(RSS_RC_FIXQP);
+
+    reset(&st, &ctx);
+    cfg.init_qp = 30;
+    CHECK(hal_enc_create_channel(&ctx, 0, &cfg) == RSS_OK, "create failed");
+    CHECK(hal_enc_set_qp(&ctx, 0, 36) == RSS_OK, "qp");
+    CHECK(g_drv[0].attr.rc_attr.attr_h264_fix_qp.p_qp == 36, "P %u, want 36",
+          g_drv[0].attr.rc_attr.attr_h264_fix_qp.p_qp);
+    CHECK(hal_enc_set_qp(&ctx, 0, -1) == RSS_OK, "release");
+    CHECK(g_drv[0].attr.rc_attr.attr_h264_fix_qp.p_qp == 30, "P %u, want init_qp 30",
+          g_drv[0].attr.rc_attr.attr_h264_fix_qp.p_qp);
+}
+
+/* The limits reach I and P as given, and a half-refused setting is taken back. */
+static void test_super_frames_through_the_op(void)
+{
+    static const rss_super_frame_cfg_t drop = {
+        .mode = RSS_SUPERFRM_DISCARD, .i_bits_thr = 1600000, .p_bits_thr = 600000};
+    static const rss_super_frame_cfg_t drop2 = {
+        .mode = RSS_SUPERFRM_DISCARD, .i_bits_thr = 800000, .p_bits_thr = 300000};
+    static const rss_super_frame_cfg_t again = {
+        .mode = RSS_SUPERFRM_REENCODE, .i_bits_thr = 1600000, .p_bits_thr = 600000};
+    infinity6c_state_t st;
+    rss_hal_ctx_t ctx;
+    rss_super_frame_cfg_t got;
+
+    rc_bring_up(&ctx, &st, RSS_RC_CBR);
+
+    /* Before any set, the driver's own; a mode raptor does not have is refused. */
+    g_drv[0].prio = MI3_VENC_RC_PRIORITY_FRAMEBITS_FIRST;
+    CHECK(hal_enc_get_super_frame(&ctx, 0, &got) == RSS_OK && got.mode == RSS_SUPERFRM_NONE &&
+              got.priority == RSS_RC_PRIO_FRAMEBITS,
+          "mode %d priority %d", (int)got.mode, (int)got.priority);
+    g_drv[0].prio = 0;
+    got.mode = (rss_super_frame_mode_t)7;
+    CHECK(hal_enc_set_super_frame(&ctx, 0, &got) == RSS_ERR_INVAL && g_sf_sets == 0, "mode 7");
+
+    /* With no config before it, a refused priority leaves mode NONE. */
+    g_prio_ret = -1;
+    CHECK(hal_enc_set_super_frame(&ctx, 0, &drop) == RSS_ERR_IO, "want an I/O error");
+    CHECK(g_drv[0].sf.super_frm_mode == MI3_VENC_SUPERFRM_NONE && !st.enc_rcx[0].superfrm_set,
+          "mode %u left behind", g_drv[0].sf.super_frm_mode);
+    g_prio_ret = 0;
+
+    CHECK(hal_enc_set_super_frame(&ctx, 0, &drop) == RSS_OK, "discard");
+    CHECK(g_drv[0].sf.super_frm_mode == MI3_VENC_SUPERFRM_DISCARD &&
+              g_drv[0].sf.super_i_frm_bits_thr == 1600000 &&
+              g_drv[0].sf.super_p_frm_bits_thr == 600000,
+          "mode %u I %u P %u", g_drv[0].sf.super_frm_mode, g_drv[0].sf.super_i_frm_bits_thr,
+          g_drv[0].sf.super_p_frm_bits_thr);
+    CHECK(g_drv[0].prio == MI3_VENC_RC_PRIORITY_BITRATE_FIRST, "priority %u", g_drv[0].prio);
+    CHECK(hal_enc_get_super_frame(&ctx, 0, &got) == RSS_OK && got.mode == RSS_SUPERFRM_DISCARD &&
+              got.i_bits_thr == 1600000 && got.p_bits_thr == 600000,
+          "read back mode %d I %u P %u", (int)got.mode, got.i_bits_thr, got.p_bits_thr);
+
+    /* With one, it goes back to that. */
+    g_prio_ret = -1;
+    CHECK(hal_enc_set_super_frame(&ctx, 0, &drop2) == RSS_ERR_IO, "want an I/O error");
+    CHECK(g_drv[0].sf.super_i_frm_bits_thr == 1600000 &&
+              st.enc_rcx[0].superfrm.super_i_frm_bits_thr == 1600000,
+          "driver I %u, record I %u", g_drv[0].sf.super_i_frm_bits_thr,
+          st.enc_rcx[0].superfrm.super_i_frm_bits_thr);
+    g_prio_ret = 0;
+
+    /* Re-encode, which the driver refuses as not supported: nothing changes. */
+    g_prio_sets = 0;
+    g_sf_ret = (int)0xa0022008u;
+    CHECK(hal_enc_set_super_frame(&ctx, 0, &again) == RSS_ERR_NOTSUP, "want not supported");
+    CHECK(g_prio_sets == 0, "the priority was sent for a refused mode");
+    CHECK(st.enc_rcx[0].superfrm.super_frm_mode == MI3_VENC_SUPERFRM_DISCARD, "record changed");
+    g_sf_ret = 0;
+
+    /* A bitrate change sends it again. */
+    g_sf_sets = 0;
+    CHECK(hal_enc_set_bitrate(&ctx, 0, 3000000) == RSS_OK, "bitrate");
+    CHECK(g_sf_sets == 1, "sent %d times after a reapply, want 1", g_sf_sets);
+}
+
+/* JPEG has no I and P frames to bound. */
+static void test_a_jpeg_channel_refuses_the_extras(void)
+{
+    infinity6c_state_t st;
+    rss_hal_ctx_t ctx;
+    rss_video_config_t cfg = rc_cfg(RSS_RC_CBR);
+    rss_super_frame_cfg_t sf = {.mode = RSS_SUPERFRM_DISCARD, .i_bits_thr = 1, .p_bits_thr = 1};
+
+    reset(&st, &ctx);
+    cfg.codec = RSS_CODEC_JPEG;
+    CHECK(hal_enc_create_channel(&ctx, 2, &cfg) == RSS_OK, "create");
+    CHECK(hal_enc_set_qp_bounds(&ctx, 2, 20, 40) == RSS_ERR_NOTSUP, "bounds");
+    CHECK(hal_enc_set_max_pic_size(&ctx, 2, 100, 100) == RSS_ERR_NOTSUP, "size");
+    CHECK(hal_enc_set_super_frame(&ctx, 2, &sf) == RSS_ERR_NOTSUP, "super frame");
+    CHECK(g_rcp_sets + g_sf_sets + g_prio_sets == 0, "the driver was called");
+
+    /* Nor when the channel was H.264 with a record before. */
+    rc_bring_up(&ctx, &st, RSS_RC_CBR);
+    CHECK(hal_enc_set_qp_bounds(&ctx, 0, 20, 40) == RSS_OK, "bounds, H.264");
+    CHECK(hal_enc_set_super_frame(&ctx, 0, &sf) == RSS_OK, "super frame, H.264");
+    CHECK(hal_enc_destroy_channel(&ctx, 0) == RSS_OK, "destroy");
+    g_rcp_sets = g_sf_sets = g_prio_sets = 0;
+    CHECK(hal_enc_create_channel(&ctx, 0, &cfg) == RSS_OK, "re-create as JPEG");
+    CHECK(g_rcp_sets + g_sf_sets + g_prio_sets == 0, "the H.264 record reached a JPEG channel");
+}
+
 int main(void)
 {
     test_the_sub_cascades_off_the_main();
@@ -733,6 +1313,21 @@ int main(void)
     test_a_sub_larger_than_its_main_says_so();
     test_rc_modes_use_the_drivers_numbering();
     test_qp_bounds_are_not_inverted();
+    test_the_size_unit_comes_from_its_variable();
+    test_a_channel_nobody_configured_gets_no_new_call();
+    test_cbr_config_bounds_are_pushed_at_create();
+    test_each_op_reaches_its_field();
+    test_frame_bounds_hold_the_i_frames_too();
+    test_an_inverted_config_pair_is_swapped_for_both();
+    test_the_record_outlives_a_mode_change_and_a_recreate();
+    test_a_refused_op_leaves_no_trace();
+    test_a_refused_op_leaves_the_earlier_i_bounds();
+    test_a_refused_op_does_not_warn_twice();
+    test_a_failed_read_back_sends_nothing();
+    test_a_library_without_the_calls();
+    test_a_released_qp_is_init_qp();
+    test_super_frames_through_the_op();
+    test_a_jpeg_channel_refuses_the_extras();
 
     if (failures) {
         printf("test_enc_i6c: %d failure(s)\n", failures);
