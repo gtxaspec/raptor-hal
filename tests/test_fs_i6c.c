@@ -66,6 +66,14 @@ void i6c_isp_flush_knobs(infinity6c_state_t *st)
     (void)st;
 }
 
+/* Orientation in the ISP, the default (RSS_I6C_ORIENT_AT unset), unless a case says otherwise. */
+static bool g_orient_at_sensor;
+
+bool i6c_orient_at_sensor(void)
+{
+    return g_orient_at_sensor;
+}
+
 /* ================================================================
  * THE SENSOR
  * ================================================================ */
@@ -114,12 +122,16 @@ static int snr_set_fps(unsigned int pad, unsigned int fps)
     return 0;
 }
 
+static int g_orien_m = -1;
+static int g_orien_f = -1;
+static int g_orien_ret;
+
 static int snr_set_orien(unsigned int pad, unsigned char mirror, unsigned char flip)
 {
     (void)pad;
-    (void)mirror;
-    (void)flip;
-    return 0;
+    g_orien_m = mirror;
+    g_orien_f = flip;
+    return g_orien_ret;
 }
 
 static int snr_set_plane_mode(unsigned int pad, unsigned char multi)
@@ -163,14 +175,116 @@ static infinity6c_state_t *state(int mode)
 
     g_set_res = -1;
     g_set_fps = -1;
+    g_orien_m = -1;
+    g_orien_f = -1;
+    g_orient_at_sensor = false;
     g_log_len = 0;
     g_log[0] = '\0';
     return &st;
 }
 
 /* ================================================================
+ * ORIENTATION AT BRING-UP
+ * ================================================================ */
+
+/* In the ISP (the default), the sensor is brought up unflipped whatever is asked. */
+static void test_bringup_leaves_the_sensor_unflipped_by_default(void)
+{
+    infinity6c_state_t *st = state(-1);
+
+    st->isp_mirror_req = 1;
+    st->isp_flip_req = 1;
+    CHECK(i6c_snr_select(st, 1920, 1080, 60) == RSS_OK, "select failed");
+    CHECK(g_orien_m == 0 && g_orien_f == 0, "SetOrien(%d, %d), want (0, 0)", g_orien_m, g_orien_f);
+}
+
+/*
+ * At the sensor (RSS_I6C_ORIENT_AT=sensor), the request held from rvd's [image] block is
+ * written.
+ */
+static void test_bringup_writes_the_held_request_at_the_sensor(void)
+{
+    infinity6c_state_t *st = state(-1);
+
+    g_orient_at_sensor = true;
+    st->isp_mirror_req = 0;
+    st->isp_flip_req = 1;
+    CHECK(i6c_snr_select(st, 1920, 1080, 60) == RSS_OK, "select failed");
+    CHECK(g_orien_m == 0 && g_orien_f == 1, "SetOrien(%d, %d), want (0, 1)", g_orien_m, g_orien_f);
+
+    st = state(-1);
+    g_orient_at_sensor = true;
+    st->isp_mirror_req = 1;
+    st->isp_flip_req = 1;
+    CHECK(i6c_snr_select(st, 1920, 1080, 60) == RSS_OK, "select failed");
+    CHECK(g_orien_m == 1 && g_orien_f == 1, "SetOrien(%d, %d), want (1, 1)", g_orien_m, g_orien_f);
+}
+
+static mi3_isp_chn_param_t g_chn_param;
+
+static int isp_create_dev(unsigned int device, unsigned int *combo)
+{
+    (void)device;
+    (void)combo;
+    return 0;
+}
+
+static int isp_create_chn(unsigned int device, unsigned int channel, mi3_isp_chn_attr_t *config)
+{
+    (void)device;
+    (void)channel;
+    (void)config;
+    return 0;
+}
+
+/* Keeps the block and stops the bring-up there: the rest is not what these cases ask. */
+static int isp_set_chn_param(unsigned int device, unsigned int channel, mi3_isp_chn_param_t *config)
+{
+    (void)device;
+    (void)channel;
+    g_chn_param = *config;
+    return -1;
+}
+
+/*
+ * The channel is created with the request in the ISP (the default), and with 0, 0 at the
+ * sensor: flipped in both places the picture would be back where it started.
+ */
+static void test_the_isp_channel_is_created_flipped_only_by_default(void)
+{
+    int i;
+
+    for (i = 0; i < 6; i++) {
+        infinity6c_state_t *st = state(-1);
+        int at_sensor = i >= 3, m = i % 3 != 1, f = i % 3 != 0; /* (1, 0), (0, 1), (1, 1) */
+
+        g_orient_at_sensor = at_sensor;
+        st->isp_mirror_req = m;
+        st->isp_flip_req = f;
+        st->isp.create_dev = isp_create_dev;
+        st->isp.create_chn = isp_create_chn;
+        st->isp.set_chn_param = isp_set_chn_param;
+        memset(&g_chn_param, 0x55, sizeof(g_chn_param));
+        CHECK(i6c_isp_bringup(st) == RSS_ERR_IO, "a refused SetChnParam must fail");
+        CHECK(g_chn_param.mirror == (at_sensor ? 0 : m) && g_chn_param.flip == (at_sensor ? 0 : f),
+              "%s: ISP channel mirror %d flip %d for a request of %d, %d",
+              at_sensor ? "sensor" : "isp", g_chn_param.mirror, g_chn_param.flip, m, f);
+    }
+}
+
+/* ================================================================
  * CASES
  * ================================================================ */
+
+/* A refused SetOrien stops the sensor's bring-up, as a refused 0, 0 always has. */
+static void test_a_refused_orientation_fails_the_bringup(void)
+{
+    infinity6c_state_t *st = state(-1);
+
+    g_orien_ret = -1;
+    CHECK(i6c_snr_select(st, 1920, 1080, 60) == RSS_ERR_IO, "want an I/O error");
+    g_orien_ret = 0;
+}
 
 /* The search is unchanged: with nothing named, 1080p60 takes the 4:3 mode. */
 static void test_unnamed_takes_the_first_that_covers(void)
@@ -332,6 +446,11 @@ static void test_ring_pool_failure_is_reported(void)
 
 int main(void)
 {
+    test_bringup_leaves_the_sensor_unflipped_by_default();
+    test_bringup_writes_the_held_request_at_the_sensor();
+    test_the_isp_channel_is_created_flipped_only_by_default();
+
+    test_a_refused_orientation_fails_the_bringup();
     test_unnamed_takes_the_first_that_covers();
     test_named_takes_the_later_equal_mode();
     test_mode_zero_is_a_mode();
