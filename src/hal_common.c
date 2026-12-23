@@ -67,6 +67,9 @@ __attribute__((weak, visibility("default"))) void imp_log_fun(int level, int opt
 #ifdef HAL_MODULE_VIDEO
 
 /* Encoder (hal_encoder_old.c / hal_encoder_new.c) */
+#if defined(PLATFORM_T23)
+extern int hal_enc_set_pool_size(void *ctx, uint32_t bytes);
+#endif
 extern int hal_enc_create_group(void *ctx, int grp);
 extern int hal_enc_destroy_group(void *ctx, int grp);
 extern int hal_enc_create_channel(void *ctx, int chn, const rss_video_config_t *cfg);
@@ -920,6 +923,9 @@ static const rss_hal_ops_t g_ops = {
     .fs_disable_chn_undistort = hal_fs_disable_chn_undistort,
 
     /* Encoder */
+#if defined(PLATFORM_T23)
+    .enc_set_pool_size = hal_enc_set_pool_size,
+#endif
     .enc_create_group = hal_enc_create_group,
     .enc_destroy_group = hal_enc_destroy_group,
     .enc_create_channel = hal_enc_create_channel,
@@ -1574,6 +1580,10 @@ static int hal_init(void *ctx, const rss_multi_sensor_config_t *multi_cfg)
     if (c->osd_pool_size == 0)
         c->osd_pool_size = 512 * 1024;
     IMP_OSD_SetPoolSize((int)c->osd_pool_size);
+#if defined(PLATFORM_T23)
+    if (c->enc_pool_size)
+        IMP_Encoder_SetPoolSize((int)c->enc_pool_size);
+#endif
 #if defined(PLATFORM_T23) || defined(PLATFORM_T32) || defined(PLATFORM_T33) ||                     \
     defined(PLATFORM_T40) || defined(PLATFORM_T41)
     IMP_ISP_Tuning_SetOsdPoolSize((int)c->osd_pool_size);
