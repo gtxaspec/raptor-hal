@@ -246,6 +246,7 @@ typedef struct {
      * enable. See i6c_bind_scl_to_venc.
      */
     bool shadow;
+    unsigned short sub_w, sub_h; /* a shadow's size, for its raw frames */
 
     /*
      * The SCL output port at this index belongs to a snapshot channel rather
@@ -265,6 +266,20 @@ typedef struct {
     unsigned short height;
     mi3_pixel_format_t pixfmt;
 } infinity6c_fs_chn_t;
+
+/* The one framesource channel whose raw frames are being read (hal_rawframe.c),
+ * none while depth is 0. */
+typedef struct {
+    int depth;
+    int chn;
+    int port; /* the SCL output port taken for it */
+    int fd;
+    unsigned short width;
+    unsigned short height;
+    int32_t handle;
+    bool held;
+    uint8_t *packed; /* for a frame MI does not hand over packed */
+} infinity6c_raw_t;
 
 typedef struct {
     bool created;
@@ -542,6 +557,7 @@ typedef struct {
     infinity6c_osd_region_t osd[I6C_OSD_REGION_MAX];
 
     infinity6c_fs_chn_t fs[I6C_MAX_CHN];
+    infinity6c_raw_t raw;
     infinity6c_venc_chn_t enc[I6C_MAX_CHN];
 
     /*
@@ -643,15 +659,17 @@ void i6c_set_output_depth(infinity6c_state_t *st, mi3_module_t mod, unsigned int
 
 /*
  * SCL output ports for a consumer that is not a raptor framesource channel --
- * a JPEG snapshot channel, which rvd never creates a framesource for.
- * (hal_framesource.c)
+ * a JPEG snapshot channel, which rvd never creates a framesource for, or a
+ * reader of raw frames. (hal_framesource.c)
  */
-int i6c_fs_spare_port(const infinity6c_state_t *st, unsigned int width);
-int i6c_fs_snapshot_port(infinity6c_state_t *st, int port, unsigned short width,
-                         unsigned short height, mi3_pixel_format_t pixfmt);
+int i6c_fs_take_port(infinity6c_state_t *st, unsigned short width, unsigned short height,
+                     mi3_pixel_format_t pixfmt, bool highest);
 int i6c_fs_port_ifc(infinity6c_state_t *st, int port);
 int i6c_fs_enable_port(infinity6c_state_t *st, int port);
 void i6c_fs_release_port(infinity6c_state_t *st, int port);
+
+/* Stop reading a channel's raw frames, if they are being read (hal_rawframe.c). */
+void i6c_raw_close(infinity6c_state_t *st, int chn);
 
 /*
  * Load the per-sensor IQ tuning on the first delivered frame (hal_framesource.c).

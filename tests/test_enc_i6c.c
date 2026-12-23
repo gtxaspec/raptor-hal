@@ -99,22 +99,21 @@ void i6c_set_output_depth(infinity6c_state_t *st, mi3_module_t mod, unsigned int
     (void)max;
 }
 
-int i6c_fs_spare_port(const infinity6c_state_t *st, unsigned int width)
+int i6c_fs_take_port(infinity6c_state_t *st, unsigned short width, unsigned short height,
+                     mi3_pixel_format_t pixfmt, bool highest)
 {
     (void)st;
-    (void)width;
-    return -1;
-}
-
-int i6c_fs_snapshot_port(infinity6c_state_t *st, int port, unsigned short width,
-                         unsigned short height, mi3_pixel_format_t pixfmt)
-{
-    (void)st;
-    (void)port;
     (void)width;
     (void)height;
     (void)pixfmt;
-    return RSS_OK;
+    (void)highest;
+    return RSS_ERR_BUSY;
+}
+
+void i6c_raw_close(infinity6c_state_t *st, int chn)
+{
+    (void)st;
+    (void)chn;
 }
 
 int i6c_fs_port_ifc(infinity6c_state_t *st, int port)

@@ -39,6 +39,9 @@ typedef struct hal_nn_backend {
 #ifdef HAL_NN_OJZDL
 extern const hal_nn_backend_t hal_nn_ojzdl;
 #endif
+#ifdef HAL_NN_IPU
+extern const hal_nn_backend_t hal_nn_ipu;
+#endif
 
 /* name + shape helper for backends */
 void hal_nn_tensor_set(rss_nn_tensor_t *t, const char *name, rss_nn_dtype_t dtype, int h, int w,

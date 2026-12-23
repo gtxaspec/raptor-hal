@@ -95,6 +95,10 @@ int hal_fs_set_channel_attr(void *ctx, int chn, const rss_fs_config_t *cfg);
 int hal_fs_destroy_channel(void *ctx, int chn);
 int hal_fs_enable_channel(void *ctx, int chn);
 int hal_fs_disable_channel(void *ctx, int chn);
+int hal_fs_get_frame(void *ctx, int chn, void **frame_data, rss_frame_info_t *info);
+int hal_fs_release_frame(void *ctx, int chn, void *frame_data);
+int hal_fs_set_frame_depth(void *ctx, int chn, int depth);
+int hal_fs_get_frame_depth(void *ctx, int chn, int *depth);
 
 /* ── Encoder: VENC (infinity6c/hal_encoder.c) ── */
 
@@ -673,12 +677,13 @@ static const rss_hal_ops_t g_ops = {
     .fs_enable_channel = hal_fs_enable_channel,
     .fs_disable_channel = hal_fs_disable_channel,
 
-    /*
-     * VENC. fs_get_frame and its release are deliberately absent: raw frame
-     * readback means a user-facing MI_SYS output port on the scaler, which
-     * nothing in raptor asks for on this part, and RSS_HAL_CALL turns the
-     * absence into RSS_ERR_NOTSUP rather than a crash.
-     */
+    /* Raw frames, of the sub stream only (hal_rawframe.c). */
+    .fs_get_frame = hal_fs_get_frame,
+    .fs_release_frame = hal_fs_release_frame,
+    .fs_set_frame_depth = hal_fs_set_frame_depth,
+    .fs_get_frame_depth = hal_fs_get_frame_depth,
+
+    /* VENC. */
     .enc_create_channel = hal_enc_create_channel,
     .enc_destroy_channel = hal_enc_destroy_channel,
 
