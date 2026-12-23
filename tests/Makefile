@@ -65,18 +65,27 @@ $(I6C_TESTS): %: %.c $(wildcard ../src/infinity6c/*.c ../src/infinity6c/*.h ../i
 	$(CC) $(I6C_TEST_CFLAGS) -o $@ $< \
 		$(if $(filter test_%,$@),../src/infinity6c/i6c_mi.c -ldl) $(LDFLAGS)
 
-test: tests $(RC_BINS) test_nna_pin $(ISP_BINS) $(I6C_TESTS)
+# The Infinity6C IPU backend of the NN API, the device stubbed. No SDK headers.
+NN_IPU_SRCS = ../src/hal_nn.c ../src/hal_ivs_yolo.c ../src/ojzdl/ojzdl_resize.c
+test_nn_ipu: test_nn_ipu.c ../src/hal_nn_ipu.c ../src/infinity6c/ipu/ipu_rt.c $(NN_IPU_SRCS) $(wildcard ../src/*.h ../src/infinity6c/ipu/*.h ../include/*.h)
+	$(CC) -Wall -Wextra -std=c11 -D_GNU_SOURCE -g -fsanitize=$(SAN) -fno-sanitize-recover=all \
+		-DPLATFORM_INFINITY6C=1 -DHAL_NN_IPU -I../include -I../src -I../src/infinity6c/ipu \
+		-o $@ $< $(NN_IPU_SRCS) -ldl $(LDFLAGS)
+
+test: tests $(RC_BINS) test_nna_pin $(ISP_BINS) $(I6C_TESTS) test_nn_ipu
 	./tests
+	./test_nn_ipu
 	for t in $(RC_BINS); do ./$$t || exit 1; done
 	./test_nna_pin
 	for t in $(ISP_BINS); do ./$$t || exit 1; done
 	for t in $(I6C_TESTS); do ./$$t || exit 1; done
 
 # The Infinity6C tests alone: they need sigmastar-mi-headers, not ingenic-headers.
-test-i6c: $(I6C_TESTS)
+test-i6c: $(I6C_TESTS) test_nn_ipu
+	./test_nn_ipu
 	for t in $(I6C_TESTS); do ./$$t || exit 1; done
 
 clean:
-	rm -f tests tests_rc_* test_nna_pin test_isp_imp_* $(I6C_TESTS)
+	rm -f tests tests_rc_* test_nna_pin test_isp_imp_* $(I6C_TESTS) test_nn_ipu
 
 .PHONY: test test-i6c clean
