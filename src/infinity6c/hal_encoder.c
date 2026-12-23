@@ -69,7 +69,7 @@ static int i6c_enc_codec(rss_codec_t codec, mi3_venc_type_t *out)
     }
 }
 
-/* RSS_I6C_VENC_BUF_DIV: 1, 2 or 4; any other value means 4 (i6c_venc_buf.h).
+/* RSS_I6C_VENC_BUF_DIV: 1, 2 or 4; any other value means 2 (i6c_venc_buf.h).
  * The warning is only when the divisor is applied. JPEG and fixed-QP keep a
  * byte per pixel and do not use it. */
 static unsigned int i6c_enc_buf_div(int applied)
@@ -77,7 +77,7 @@ static unsigned int i6c_enc_buf_div(int applied)
     const char *env = getenv("RSS_I6C_VENC_BUF_DIV");
 
     if (applied && env && !i6c_venc_buf_div_valid(env))
-        HAL_LOG_WARN("infinity6c: RSS_I6C_VENC_BUF_DIV=%s is not 1, 2 or 4 -- using 4", env);
+        HAL_LOG_WARN("infinity6c: RSS_I6C_VENC_BUF_DIV=%s is not 1, 2 or 4 -- using 2", env);
     return i6c_venc_buf_div(env);
 }
 
@@ -87,8 +87,8 @@ static unsigned int i6c_enc_buf_div(int applied)
  * max* and the plain dimensions are set to the same thing: the max pair sizes
  * the encoder's internal buffers and the plain pair is the picture, and a
  * channel that will not be resized wants them equal. buf_size is sized by
- * i6c_venc_buf_size (i6c_venc_buf.h): for H.26x a quarter of a byte per pixel by
- * default, not the vendor's one byte, which held 4.81 MiB for a 2592x1944 main;
+ * i6c_venc_buf_size (i6c_venc_buf.h): for H.26x half a byte per pixel by
+ * default, not the one byte it was, which held 4.81 MiB for a 2592x1944 main;
  * JPEG keeps the one byte.
  */
 static void i6c_enc_fill_attrib(mi3_venc_attr_t *attrib, const rss_video_config_t *cfg,
