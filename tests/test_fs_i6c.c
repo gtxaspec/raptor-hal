@@ -17,9 +17,13 @@
 #define HAL_MODULE_VIDEO 1
 
 #include "infinity6c/hal_framesource.c"
+#include "infinity6c/hal_rawframe.c"
 
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 static char g_log[4096];
 static size_t g_log_len;
@@ -330,6 +334,349 @@ static void test_ring_pool_failure_is_reported(void)
     CHECK(!strstr(g_log, "SCL ring 720"), "a refused pool logged a depth:\n%s", g_log);
 }
 
+/* ================================================================
+ * RAW FRAMES
+ *
+ * The scaler hands over a frame from a buffer below 4 GB, since its record
+ * carries 32-bit addresses, and a pipe stands in for the port's descriptor: a
+ * byte in it is a frame waiting.
+ * ================================================================ */
+
+#define RAW_W 64
+#define RAW_H 36
+
+static struct {
+    int pipe[2];
+    uint8_t *mem;
+    unsigned int stride, w, h, type;
+    int bufs_out, fds_open;
+    int get_ret, fd_ret, enable_ret, param_ret, depth_ret;
+    unsigned int enabled; /* a bit per port */
+    unsigned int depth[I6C_MAX_CHN];
+    mi3_scl_port_param_t param[I6C_MAX_CHN];
+} g_raw;
+
+static int raw_get_buf(mi3_chn_port_t *port, void *info, int32_t *handle)
+{
+    i6c_buf_info_t *bi = info;
+    uint32_t base = (uint32_t)(uintptr_t)g_raw.mem;
+    char c;
+
+    CHECK(port->mod_id == MI3_MODULE_ID_SCL, "module %d", port->mod_id);
+    if (read(g_raw.pipe[0], &c, 1) != 1 || g_raw.get_ret)
+        return g_raw.get_ret ? g_raw.get_ret : -1;
+    bi->pts = 1234567;
+    bi->type = g_raw.type;
+    bi->width = (uint16_t)g_raw.w;
+    bi->height = (uint16_t)g_raw.h;
+    bi->virt[0] = base;
+    bi->virt[1] = base + g_raw.stride * g_raw.h;
+    bi->phys[0] = 0x21000000;
+    bi->stride[0] = bi->stride[1] = g_raw.stride;
+    *handle = 77;
+    g_raw.bufs_out++;
+    return 0;
+}
+
+static int raw_put_buf(int32_t handle)
+{
+    CHECK(handle == 77, "handle %d", handle);
+    g_raw.bufs_out--;
+    return 0;
+}
+
+static int raw_get_fd(mi3_chn_port_t *port, int32_t *fd)
+{
+    (void)port;
+    if (g_raw.fd_ret) {
+        *fd = 0; /* what a failed call leaves there is not a descriptor */
+        return g_raw.fd_ret;
+    }
+    g_raw.fds_open++;
+    *fd = g_raw.pipe[0];
+    return 0;
+}
+
+static int raw_close_fd(int32_t fd)
+{
+    CHECK(fd == g_raw.pipe[0], "fd %d", fd);
+    g_raw.fds_open--;
+    return 0;
+}
+
+static int raw_set_depth(uint16_t soc, mi3_chn_port_t *port, uint32_t user, uint32_t buf)
+{
+    (void)soc;
+    CHECK(buf >= user + 2, "%u buffers for %u frames", buf, user);
+    if (user && g_raw.depth_ret)
+        return g_raw.depth_ret;
+    g_raw.depth[port->port_id] = user;
+    return 0;
+}
+
+static int scl_set_port_param(unsigned int dev, unsigned int chn, unsigned int port,
+                              mi3_scl_port_param_t *cfg)
+{
+    (void)dev;
+    (void)chn;
+    g_raw.param[port] = *cfg;
+    return g_raw.param_ret;
+}
+
+static int scl_enable_port(unsigned int dev, unsigned int chn, unsigned int port)
+{
+    (void)dev;
+    (void)chn;
+    if (g_raw.enable_ret)
+        return g_raw.enable_ret;
+    g_raw.enabled |= 1u << port;
+    return 0;
+}
+
+static int scl_disable_port(unsigned int dev, unsigned int chn, unsigned int port)
+{
+    (void)dev;
+    (void)chn;
+    g_raw.enabled &= ~(1u << port);
+    return 0;
+}
+
+/* The layout rvd builds: a main on port 0 and a sub that cascades off it. */
+static rss_hal_ctx_t *raw_setup(void)
+{
+    static infinity6c_state_t st;
+    static rss_hal_ctx_t hal;
+    rss_fs_config_t cfg;
+
+    if (!g_raw.mem) {
+        g_raw.mem = mmap(NULL, 1 << 16, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+        if (g_raw.mem == MAP_FAILED || pipe(g_raw.pipe) != 0) {
+            perror("raw_setup");
+            exit(1);
+        }
+        for (int i = 0; i < 1 << 16; i++)
+            g_raw.mem[i] = (uint8_t)(i * 7 + (i >> 8));
+    }
+    memset(g_raw.depth, 0, sizeof(g_raw.depth));
+    g_raw.stride = g_raw.w = RAW_W;
+    g_raw.h = RAW_H;
+    g_raw.type = I6C_BUF_FRAME;
+    g_raw.bufs_out = g_raw.fds_open = 0;
+    g_raw.get_ret = g_raw.fd_ret = g_raw.enable_ret = g_raw.param_ret = 0;
+    g_raw.depth_ret = 0;
+    g_raw.enabled = 0;
+
+    memset(&st, 0, sizeof(st));
+    memset(&hal, 0, sizeof(hal));
+    hal.platform = &st;
+    st.sys.get_buf = raw_get_buf;
+    st.sys.put_buf = raw_put_buf;
+    st.sys.get_fd = raw_get_fd;
+    st.sys.close_fd = raw_close_fd;
+    st.sys.set_output_depth = raw_set_depth;
+    st.scl.set_port_param = scl_set_port_param;
+    st.scl.enable_port = scl_enable_port;
+    st.scl.disable_port = scl_disable_port;
+    st.pipeline_up = true;
+    st.pipeline_refs = 1;
+    st.fs[0].configured = st.fs[0].enabled = true;
+    st.scl_video_port = 0;
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.width = 1920;
+    cfg.height = 1080;
+    cfg.scaler.enable = true;
+    cfg.scaler.out_width = RAW_W;
+    cfg.scaler.out_height = RAW_H;
+    CHECK(hal_fs_create_channel(&hal, 1, &cfg) == RSS_OK, "the sub's channel");
+    CHECK(st.fs[1].shadow, "the sub holds a port");
+    return &hal;
+}
+
+static void raw_frame_waiting(void)
+{
+    CHECK(write(g_raw.pipe[1], "f", 1) == 1, "pipe");
+}
+
+/* Taken at depth 1, on the top port and at the sub's size; given back at 0. */
+static void test_raw_takes_and_returns_a_port(void)
+{
+    rss_hal_ctx_t *hal = raw_setup();
+    infinity6c_state_t *st = hal->platform;
+    int depth = -1;
+
+    CHECK(hal_fs_get_frame_depth(hal, 1, &depth) == RSS_OK && depth == 0, "depth %d", depth);
+    CHECK(hal_fs_set_frame_depth(hal, 1, 1) == RSS_OK, "open");
+    CHECK(hal_fs_get_frame_depth(hal, 1, &depth) == RSS_OK && depth == 1, "depth %d", depth);
+    CHECK(g_raw.enabled == 1u << 3 && st->fs[3].snapshot, "ports 0x%x", g_raw.enabled);
+    CHECK(g_raw.param[3].scl_output_size.width == RAW_W &&
+              g_raw.param[3].scl_output_size.height == RAW_H,
+          "port at %ux%u", g_raw.param[3].scl_output_size.width,
+          g_raw.param[3].scl_output_size.height);
+    CHECK(hal_fs_set_frame_depth(hal, 0, 1) == RSS_ERR_NOTSUP, "the main while the sub is read");
+    CHECK(g_raw.depth[3] == 1, "user depth %u", g_raw.depth[3]);
+    CHECK(hal_fs_set_frame_depth(hal, 1, 1) == RSS_OK, "a second open of the same channel");
+    CHECK(i6c_fs_take_port(st, 2560, 1440, 0, false) == 1, "the wide port was not left free");
+
+    CHECK(hal_fs_set_frame_depth(hal, 1, 0) == RSS_OK, "close");
+    CHECK(g_raw.enabled == 0 && g_raw.fds_open == 0, "ports 0x%x, %d fds", g_raw.enabled,
+          g_raw.fds_open);
+    CHECK(!st->fs[3].configured && !st->fs[3].snapshot, "port 3 kept");
+    CHECK(st->fs[1].configured && st->fs[1].shadow, "the sub's channel went with it");
+    CHECK(hal_fs_set_frame_depth(hal, 1, 0) == RSS_OK, "a second close");
+}
+
+static void test_raw_frame_is_mi_s_own_when_packed(void)
+{
+    rss_hal_ctx_t *hal = raw_setup();
+    rss_frame_info_t info;
+    void *frame = NULL, *again;
+
+    CHECK(hal_fs_set_frame_depth(hal, 1, 1) == RSS_OK, "open");
+    raw_frame_waiting();
+    CHECK(hal_fs_get_frame(hal, 1, &frame, &info) == RSS_OK, "get");
+    CHECK(info.virt_addr == g_raw.mem, "copied a packed frame");
+    CHECK(info.width == RAW_W && info.height == RAW_H && info.pixfmt == RSS_PIXFMT_NV12 &&
+              info.size == RAW_W * RAW_H * 3 / 2,
+          "%ux%u, %u bytes", info.width, info.height, info.size);
+    CHECK(info.timestamp == 1234567 && info.phys_addr == 0x21000000, "pts or address");
+    CHECK(hal_fs_get_frame(hal, 1, &again, &info) == RSS_ERR_INVAL, "a second frame held");
+    CHECK(hal_fs_release_frame(hal, 1, frame) == RSS_OK && g_raw.bufs_out == 0, "release");
+    CHECK(hal_fs_release_frame(hal, 1, frame) == RSS_ERR_INVAL, "released twice");
+    hal_fs_set_frame_depth(hal, 1, 0);
+}
+
+static void test_raw_frame_with_padded_rows_is_packed(void)
+{
+    rss_hal_ctx_t *hal = raw_setup();
+    rss_frame_info_t info;
+    void *frame = NULL;
+    const uint8_t *p;
+
+    g_raw.stride = RAW_W + 32;
+    CHECK(hal_fs_set_frame_depth(hal, 1, 1) == RSS_OK, "open");
+    raw_frame_waiting();
+    CHECK(hal_fs_get_frame(hal, 1, &frame, &info) == RSS_OK, "get");
+    p = info.virt_addr;
+    for (int y = 0; y < RAW_H * 3 / 2; y++)
+        CHECK(!memcmp(p + y * RAW_W, g_raw.mem + y * (RAW_W + 32), RAW_W), "row %d", y);
+    /* Closing with the frame still out gives it back. */
+    CHECK(hal_fs_set_frame_depth(hal, 1, 0) == RSS_OK && g_raw.bufs_out == 0, "%d buffers out",
+          g_raw.bufs_out);
+}
+
+static pthread_barrier_t g_race;
+static rss_hal_ctx_t *g_race_hal;
+
+static void *raw_opener(void *arg)
+{
+    int chn = (int)(intptr_t)arg, ret;
+
+    pthread_barrier_wait(&g_race);
+    ret = hal_fs_set_frame_depth(g_race_hal, chn, 1);
+    pthread_barrier_wait(&g_race);
+    return (void *)(intptr_t)ret;
+}
+
+/* rvd's ring thread opens the sub while its control thread opens an extra
+ * stream, a cascade too: one of them gets the frames. */
+static void test_raw_goes_to_one_channel(void)
+{
+    rss_hal_ctx_t *hal = raw_setup();
+    infinity6c_state_t *st = hal->platform;
+
+    st->fs[2] = st->fs[1];
+    g_race_hal = hal;
+    pthread_barrier_init(&g_race, NULL, 2);
+    for (int i = 0; i < 2000; i++) {
+        pthread_t t[2];
+        void *ret[2];
+
+        for (int k = 0; k < 2; k++)
+            if (pthread_create(&t[k], NULL, raw_opener, (void *)(intptr_t)(k + 1)) != 0)
+                exit(1);
+        for (int k = 0; k < 2; k++)
+            pthread_join(t[k], &ret[k]);
+        CHECK(((intptr_t)ret[0] == RSS_OK) != ((intptr_t)ret[1] == RSS_OK), "both or neither open");
+        CHECK(g_raw.fds_open == 1, "%d descriptors for one reader", g_raw.fds_open);
+        hal_fs_set_frame_depth(hal, 1, 0);
+        hal_fs_set_frame_depth(hal, 2, 0);
+        CHECK(g_raw.enabled == 0 && g_raw.fds_open == 0, "ports %#x kept", g_raw.enabled);
+        if (failures)
+            break;
+    }
+    pthread_barrier_destroy(&g_race);
+}
+
+static void test_raw_failures_leave_nothing_taken(void)
+{
+    rss_hal_ctx_t *hal = raw_setup();
+    infinity6c_state_t *st = hal->platform;
+    rss_frame_info_t info;
+    void *frame;
+
+    CHECK(hal_fs_get_frame(hal, 1, &frame, &info) == RSS_ERR_INVAL, "a frame with depth 0");
+    CHECK(hal_fs_set_frame_depth(hal, 0, 1) == RSS_ERR_NOTSUP, "raw frames of the main");
+
+    g_raw.param_ret = -1;
+    CHECK(hal_fs_set_frame_depth(hal, 1, 1) == RSS_ERR_IO, "a refused size");
+    g_raw.param_ret = 0;
+    g_raw.enable_ret = -1;
+    CHECK(hal_fs_set_frame_depth(hal, 1, 1) == RSS_ERR_IO, "a port that will not start");
+    g_raw.enable_ret = 0;
+    g_raw.fd_ret = -1;
+    CHECK(hal_fs_set_frame_depth(hal, 1, 1) == RSS_ERR_IO, "a port with no descriptor");
+    g_raw.fd_ret = 0;
+    g_raw.depth_ret = -1;
+    CHECK(hal_fs_set_frame_depth(hal, 1, 1) == RSS_ERR_IO, "a refused depth");
+    g_raw.depth_ret = 0;
+    CHECK(g_raw.fds_open == 0, "%d descriptors kept", g_raw.fds_open);
+    CHECK(g_raw.enabled == 0 && !st->fs[3].snapshot && st->raw.depth == 0, "port kept");
+
+    /* All four in use: snapshots of two streams and one more consumer. */
+    while (i6c_fs_take_port(st, 640, 360, 0, false) >= 0)
+        ;
+    CHECK(hal_fs_set_frame_depth(hal, 1, 1) == RSS_ERR_BUSY, "a fifth port");
+    for (int i = 1; i < I6C_MAX_CHN; i++)
+        i6c_fs_release_port(st, i);
+
+    CHECK(hal_fs_set_frame_depth(hal, 1, 1) == RSS_OK, "open");
+    g_raw.w = RAW_W / 2;
+    raw_frame_waiting();
+    CHECK(hal_fs_get_frame(hal, 1, &frame, &info) == RSS_ERR_IO, "another size");
+    g_raw.w = RAW_W;
+    g_raw.type = 0;
+    raw_frame_waiting();
+    CHECK(hal_fs_get_frame(hal, 1, &frame, &info) == RSS_ERR_IO, "not a frame");
+    CHECK(g_raw.bufs_out == 0, "%d buffers out", g_raw.bufs_out);
+    CHECK(hal_fs_get_frame(hal, 1, &frame, &info) == RSS_ERR_TIMEOUT, "no frame waiting");
+    hal_fs_set_frame_depth(hal, 1, 0);
+
+    st->sys.get_buf = NULL;
+    CHECK(hal_fs_set_frame_depth(hal, 1, 1) == RSS_ERR_NOTSUP, "a library without GetBuf");
+}
+
+/* set-resolution: the channel gets a new size, and is destroyed and made again. */
+static void test_raw_follows_the_channel(void)
+{
+    rss_hal_ctx_t *hal = raw_setup();
+    infinity6c_state_t *st = hal->platform;
+    rss_fs_config_t cfg;
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.width = 32;
+    cfg.height = 18;
+    CHECK(hal_fs_set_channel_attr(hal, 1, &cfg) == RSS_OK, "a new size");
+    CHECK(hal_fs_set_frame_depth(hal, 1, 1) == RSS_OK, "open");
+    CHECK(g_raw.param[3].scl_output_size.width == 32, "port still at %u",
+          g_raw.param[3].scl_output_size.width);
+    st->pipeline_refs = 2;
+    CHECK(hal_fs_destroy_channel(hal, 1) == RSS_OK, "destroy");
+    CHECK(g_raw.enabled == 0 && g_raw.fds_open == 0 && st->raw.depth == 0,
+          "the raw port outlived its channel");
+}
+
 int main(void)
 {
     test_unnamed_takes_the_first_that_covers();
@@ -342,6 +689,12 @@ int main(void)
     test_ring_takes_4_2_and_1();
     test_ring_refuses_other_values();
     test_ring_pool_failure_is_reported();
+    test_raw_takes_and_returns_a_port();
+    test_raw_frame_is_mi_s_own_when_packed();
+    test_raw_frame_with_padded_rows_is_packed();
+    test_raw_failures_leave_nothing_taken();
+    test_raw_goes_to_one_channel();
+    test_raw_follows_the_channel();
 
     if (failures) {
         printf("test_fs_i6c: %d failure(s)\n", failures);

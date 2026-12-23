@@ -28,6 +28,7 @@
 #include "infinity6c_state.h"
 
 #include <ctype.h>
+#include <pthread.h>
 #include <stdlib.h>
 
 /* ================================================================
@@ -1093,8 +1094,9 @@ static bool i6c_fs_port_takes_width(int port, unsigned int width)
 }
 
 /*
- * i6c_fs_spare_port -- the lowest SCL output port free for a `width`-wide
- * snapshot, or -1.
+ * i6c_fs_spare_port -- an SCL output port free for a `width`-wide snapshot, or
+ * -1: the lowest, or the highest for a consumer that should leave the low, wide
+ * ones to others.
  *
  * Safe to ask at register time because rvd configures every framesource port
  * before creating any encoder channel: pipeline_init runs its fs_create_channel
@@ -1109,11 +1111,13 @@ static bool i6c_fs_port_takes_width(int port, unsigned int width)
  * port 1, the only spare port wide enough for a full-resolution snapshot. That
  * alone is why the full-size JPEG channel used to be handed port 2 and refused.
  */
-int i6c_fs_spare_port(const infinity6c_state_t *st, unsigned int width)
+static int i6c_fs_spare_port(const infinity6c_state_t *st, unsigned int width, bool highest)
 {
-    int i;
+    int n;
 
-    for (i = 0; i < I6C_MAX_CHN; i++) {
+    for (n = 0; n < I6C_MAX_CHN; n++) {
+        int i = highest ? I6C_MAX_CHN - 1 - n : n;
+
         if (st->fs[i].configured && !st->fs[i].shadow)
             continue;
         if (st->fs[i].snapshot)
@@ -1141,8 +1145,8 @@ int i6c_fs_spare_port(const infinity6c_state_t *st, unsigned int width)
  * all. What it wants is its own size, which is what its encoder channel was
  * created for -- cloning a port was only ever a way of arriving at that.
  */
-int i6c_fs_snapshot_port(infinity6c_state_t *st, int port, unsigned short width,
-                         unsigned short height, mi3_pixel_format_t pixfmt)
+static int i6c_fs_snapshot_port(infinity6c_state_t *st, int port, unsigned short width,
+                                unsigned short height, mi3_pixel_format_t pixfmt)
 {
     mi3_scl_port_param_t cfg;
     int ret;
@@ -1174,6 +1178,27 @@ int i6c_fs_snapshot_port(infinity6c_state_t *st, int port, unsigned short width,
     st->fs[port].snapshot = true;
 
     return RSS_OK;
+}
+
+/* rvd registers a JPEG channel on its control thread while its ring thread opens
+ * the raw frames, so finding a port and marking it taken is one step. */
+static pthread_mutex_t port_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/*
+ * i6c_fs_take_port -- find a spare port and configure it. The port, or an error:
+ * RSS_ERR_BUSY when none is free that will go this wide.
+ */
+int i6c_fs_take_port(infinity6c_state_t *st, unsigned short width, unsigned short height,
+                     mi3_pixel_format_t pixfmt, bool highest)
+{
+    int port, ret = RSS_ERR_BUSY;
+
+    pthread_mutex_lock(&port_lock);
+    port = i6c_fs_spare_port(st, width, highest);
+    if (port >= 0)
+        ret = i6c_fs_snapshot_port(st, port, width, height, pixfmt);
+    pthread_mutex_unlock(&port_lock);
+    return ret == RSS_OK ? port : ret;
 }
 
 /*
@@ -1249,6 +1274,7 @@ void i6c_fs_release_port(infinity6c_state_t *st, int port)
         st->scl.disable_port(I6C_DEV_ID(I6C_SCL_DEV), I6C_SCL_CHN, (unsigned int)port);
         st->fs[port].enabled = false;
     }
+    pthread_mutex_lock(&port_lock);
     st->fs[port].snapshot = false;
     /*
      * A borrowed index goes back to being what it was. The shadow belongs to the
@@ -1258,6 +1284,16 @@ void i6c_fs_release_port(infinity6c_state_t *st, int port)
      */
     if (!st->fs[port].shadow)
         st->fs[port].configured = false;
+    pthread_mutex_unlock(&port_lock);
+}
+
+/* A shadow has no port to configure, only the size its raw frames would have. */
+static void i6c_fs_shadow_size(infinity6c_fs_chn_t *fs, const rss_fs_config_t *cfg)
+{
+    bool scaled = cfg->scaler.enable && cfg->scaler.out_width > 0 && cfg->scaler.out_height > 0;
+
+    fs->sub_w = (unsigned short)(scaled ? cfg->scaler.out_width : cfg->width);
+    fs->sub_h = (unsigned short)(scaled ? cfg->scaler.out_height : cfg->height);
 }
 
 int hal_fs_create_channel(void *ctx, int chn, const rss_fs_config_t *cfg)
@@ -1284,6 +1320,7 @@ int hal_fs_create_channel(void *ctx, int chn, const rss_fs_config_t *cfg)
     if (st->scl_video_port >= 0) {
         st->fs[chn].configured = true;
         st->fs[chn].shadow = true;
+        i6c_fs_shadow_size(&st->fs[chn], cfg);
         HAL_LOG_INFO("infinity6c: fs chn %d is a VENC cascade sub of fs chn %d, no SCL port", chn,
                      st->scl_video_port);
         return RSS_OK;
@@ -1310,8 +1347,10 @@ int hal_fs_set_channel_attr(void *ctx, int chn, const rss_fs_config_t *cfg)
         return RSS_ERR_INVAL;
 
     /* A cascade sub carries no SCL port; its size is the encoder channel's. */
-    if (st->fs[chn].shadow)
+    if (st->fs[chn].shadow) {
+        i6c_fs_shadow_size(&st->fs[chn], cfg);
         return RSS_OK;
+    }
 
     return i6c_fs_apply(st, chn, cfg);
 }
@@ -1361,6 +1400,7 @@ int hal_fs_destroy_channel(void *ctx, int chn)
     if (!st->fs[chn].configured)
         return RSS_OK;
 
+    i6c_raw_close(st, chn);
     hal_fs_disable_channel(ctx, chn);
     /* A snapshot channel's port survives its host index being destroyed; it is
      * released with the encoder channel that built it. */

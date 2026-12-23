@@ -855,7 +855,7 @@ int hal_enc_destroy_group(void *ctx, int grp)
  *
  * Which port it can have is not a free choice: the narrow scalers behind ports 2
  * and 3 stop at 1920 wide, so a full-resolution snapshot fits only on port 0 or
- * 1. See i6c_fs_spare_port, which knows both that and the fact that a cascade
+ * 1. See i6c_fs_take_port, which knows both that and the fact that a cascade
  * sub occupies an index without occupying a port.
  *
  * Every failure warns and returns RSS_OK rather than propagating. rvd treats a
@@ -901,14 +901,6 @@ int hal_enc_register_channel(void *ctx, int grp, int chn)
      */
     snap_fps = enc->cfg.fps_num / (enc->cfg.fps_den ? enc->cfg.fps_den : 1);
 
-    port = i6c_fs_spare_port(st, enc->width);
-    if (port < 0) {
-        HAL_LOG_WARN("venc chn %d: no SCL output port free that will go %u wide -- no snapshots "
-                     "on this stream",
-                     chn, enc->width);
-        return RSS_OK;
-    }
-
     /*
      * The format the rest of the chain already runs in. Taken from the video
      * port rather than assumed, and only defaulted when there is somehow no
@@ -918,10 +910,11 @@ int hal_enc_register_channel(void *ctx, int grp, int chn)
     pixfmt = st->scl_video_port >= 0 ? st->fs[st->scl_video_port].pixfmt
                                      : MI3_SYS_PIXEL_FRAME_YUV_SEMIPLANAR_420;
 
-    if ((ret = i6c_fs_snapshot_port(st, port, enc->width, enc->height, pixfmt)) != RSS_OK) {
-        HAL_LOG_WARN("venc chn %d: SCL port %d would not take %ux%u: %d -- no snapshots on this "
-                     "stream",
-                     chn, port, enc->width, enc->height, ret);
+    port = i6c_fs_take_port(st, enc->width, enc->height, pixfmt, false);
+    if (port < 0) {
+        HAL_LOG_WARN("venc chn %d: no SCL output port free that will take %ux%u: %d -- no "
+                     "snapshots on this stream",
+                     chn, enc->width, enc->height, port);
         return RSS_OK;
     }
 
@@ -1600,6 +1593,7 @@ void i6c_teardown_all(infinity6c_state_t *st)
      * exists. i6c_osd_release_all detaches, destroys and deinits RGN.
      */
     i6c_osd_release_all(st);
+    i6c_raw_close(st, st->raw.chn);
 
     /*
      * Stop the producers first. Every SCL output port is disabled and given a

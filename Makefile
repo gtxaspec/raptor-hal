@@ -222,6 +222,7 @@ endif
 ifeq ($(SIGMASTAR),1)
 CORE_SRCS  := src/infinity6c/hal_caps.c src/infinity6c/i6c_mi.c
 VIDEO_SRCS := src/infinity6c/hal_framesource.c \
+              src/infinity6c/hal_rawframe.c \
               src/infinity6c/hal_encoder.c \
               src/infinity6c/hal_isp.c \
               src/infinity6c/hal_osd.c \
