@@ -791,7 +791,9 @@ static void i6c_enc_release_own_port(infinity6c_state_t *st, int chn)
     if (!enc->owns_port)
         return;
 
+    /* The cover comes off once no frame can reach the encoder. */
     i6c_unbind_scl_from_venc(st, chn);
+    i6c_osd_uncover_snapshot(st, port);
     i6c_fs_release_port(st, port);
     enc->owns_port = false;
 }
@@ -932,8 +934,12 @@ int hal_enc_register_channel(void *ctx, int grp, int chn)
         return RSS_OK;
     }
 
+    /* The covers on the video stream do not reach this port. */
+    i6c_osd_cover_snapshot(st, port, grp);
+
     if ((ret = i6c_fs_enable_port(st, port)) != RSS_OK) {
         i6c_unbind_scl_from_venc(st, chn);
+        i6c_osd_uncover_snapshot(st, port);
         i6c_fs_release_port(st, port);
         HAL_LOG_WARN("venc chn %d: could not enable SCL port %d: %d -- no snapshots on this stream",
                      chn, port, ret);
@@ -941,6 +947,7 @@ int hal_enc_register_channel(void *ctx, int grp, int chn)
     }
 
     enc->owns_port = true;
+    enc->snap_grp = grp;
     HAL_LOG_INFO("infinity6c: venc chn %d takes SCL port %d for snapshots, %ux%u at %u fps", chn,
                  port, enc->width, enc->height, snap_fps);
 
