@@ -19,6 +19,9 @@ static const hal_nn_backend_t *const backends[] = {
 #ifdef HAL_NN_OJZDL
     &hal_nn_ojzdl,
 #endif
+#ifdef HAL_NN_IPU
+    &hal_nn_ipu,
+#endif
     NULL,
 };
 

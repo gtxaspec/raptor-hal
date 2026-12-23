@@ -29,5 +29,10 @@ jobs:
       - name: Build PLATFORM=INFINITY6C (ABI check first, -Werror)
         run: make -j"$(nproc)" PLATFORM=INFINITY6C CROSS_COMPILE=arm-linux-gnueabihf-
 
+      - name: Build it with the IPU backend (IPUD=1)
+        run: |
+          make clean
+          make -j"$(nproc)" PLATFORM=INFINITY6C IPUD=1 CROSS_COMPILE=arm-linux-gnueabihf-
+
       - name: Host tests (every I6C_TESTS suite, ASan and UBSan)
         run: make -C tests test-i6c
