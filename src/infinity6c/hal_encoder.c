@@ -17,6 +17,9 @@
  */
 
 #include "infinity6c_state.h"
+#include "i6c_venc_buf.h"
+
+#include <stdlib.h>
 
 #include <sys/select.h>
 
@@ -66,19 +69,36 @@ static int i6c_enc_codec(rss_codec_t codec, mi3_venc_type_t *out)
     }
 }
 
+/* RSS_I6C_VENC_BUF_DIV: 1, 2 or 4; any other value means 2 (i6c_venc_buf.h).
+ * The warning is only when the divisor is applied. JPEG and fixed-QP keep a
+ * byte per pixel and do not use it. */
+static unsigned int i6c_enc_buf_div(int applied)
+{
+    const char *env = getenv("RSS_I6C_VENC_BUF_DIV");
+
+    if (applied && env && !i6c_venc_buf_div_valid(env))
+        HAL_LOG_WARN("infinity6c: RSS_I6C_VENC_BUF_DIV=%s is not 1, 2 or 4 -- using 2", env);
+    return i6c_venc_buf_div(env);
+}
+
 /*
  * i6c_enc_fill_attrib -- the codec half of a channel attribute.
  *
  * max* and the plain dimensions are set to the same thing: the max pair sizes
  * the encoder's internal buffers and the plain pair is the picture, and a
- * channel that will not be resized wants them equal. buf_size is the vendor's own
- * rule of thumb, one byte per pixel, which is generous for H.26x and about right
- * for a low-quality JPEG.
+ * channel that will not be resized wants them equal. buf_size is sized by
+ * i6c_venc_buf_size (i6c_venc_buf.h): for H.26x half a byte per pixel by
+ * default, not the one byte it was, which held 4.81 MiB for a 2592x1944 main;
+ * JPEG keeps the one byte.
  */
 static void i6c_enc_fill_attrib(mi3_venc_attr_t *attrib, const rss_video_config_t *cfg,
                                 mi3_venc_type_t codec)
 {
-    unsigned int size = cfg->buf_size ? cfg->buf_size : (unsigned int)cfg->width * cfg->height;
+    int keep = codec == MI3_VENC_MODTYPE_JPEGE || cfg->rc_mode == RSS_RC_FIXQP;
+    /* A named buf_size is stored as given, so the divisor warning would name a
+     * default that channel does not use. */
+    unsigned int size = i6c_venc_buf_size(cfg->width, cfg->height, cfg->buf_size, keep,
+                                          i6c_enc_buf_div(!keep && !cfg->buf_size));
 
     memset(attrib, 0, sizeof(*attrib));
     attrib->type = codec;
@@ -522,9 +542,10 @@ static void i6c_enc_recascade_subs(infinity6c_state_t *st, int main_chn)
  * the channel's own uses_ring that decides it, not the codec. The one H.26x
  * channel that holds the engine's ring is bound through it so the encoder can
  * start on a partial frame, which is where this generation's low latency comes
- * from. A second H.26x channel and every JPEG channel are bound frame-by-frame:
- * the SCL channel drives one ring consumer at a time, so a second ring bind is
- * refused outright, and JPEG has no ring mode to begin with.
+ * from. A second H.26x channel fed by a port of its own (RSS_I6C_SUB_SOURCE=port)
+ * and every JPEG channel are bound frame-by-frame: the SCL channel drives one ring
+ * consumer at a time, so a second ring bind is refused outright, and JPEG has no
+ * ring mode to begin with.
  *
  * dst_fps is what the destination is asked to consume, and zero means "the same
  * rate the pipeline runs at". A JPEG channel passes its own much lower rate so
@@ -539,10 +560,12 @@ int i6c_bind_scl_to_venc(infinity6c_state_t *st, int port, int chn, unsigned int
     mi3_bind_type_t link;
     int ret;
 
-    if (port < 0 || port >= I6C_MAX_CHN)
+    if (port < -1 || port >= I6C_MAX_CHN)
         return RSS_ERR_INVAL;
     if (enc->bound)
         return RSS_OK;
+    if (port < 0 && (enc->device == MI3_VENC_DEV_JPEG || enc->uses_ring))
+        return RSS_ERR_INVAL;
 
     /*
      * The pair is a drop ratio to MI, so a destination cannot be asked for more
@@ -553,16 +576,21 @@ int i6c_bind_scl_to_venc(infinity6c_state_t *st, int port, int chn, unsigned int
         dst_fps = st->fps;
 
     /*
-     * A second H.26x stream is not a second SCL port. Only one SCL port can ring
-     * an H.26x channel -- a second SCL port bound to a second channel is refused
-     * (a frame-based bind to an H.26x channel is NOT_SUPPORT) -- so the engine
-     * cascades further H.26x channels off the one that holds the ring: the VENC
-     * hardware reduces the main's frame to the sub channel's smaller size. A sub
-     * binds VENC(main) -> VENC(this) as a ring, takes no SCL port, and sets no
-     * input-source config of its own (the main's ring feeds the whole cascade).
+     * A second H.26x stream is by default not a second SCL port. Only one SCL
+     * port can ring an H.26x channel, so the engine cascades further H.26x
+     * channels off the one that holds the ring: the VENC hardware reduces the
+     * main's frame to the sub channel's smaller size. A sub binds VENC(main) ->
+     * VENC(this) as a ring, takes no SCL port, and sets no input-source config of
+     * its own (the main's ring feeds the whole cascade).
      * JPEG never rings and is handled by the SCL path below.
+     *
+     * Unless the sub's framesource holds a real port: with RSS_I6C_SUB_SOURCE=port
+     * (hal_fs_create_channel) it is bound frame-by-frame off that port and
+     * takes the SCL path too.
      */
-    if (enc->device != MI3_VENC_DEV_JPEG && !enc->uses_ring) {
+    if (enc->device != MI3_VENC_DEV_JPEG && !enc->uses_ring &&
+        (port < 0 || !(st->fs[port].configured && !st->fs[port].shadow && !st->fs[port].snapshot &&
+                       port != st->scl_video_port))) {
         int main_chn = st->enc_ring_chn[i6c_enc_pool_slot(enc->device)];
 
         if (main_chn < 0) {
@@ -782,6 +810,10 @@ int i6c_unbind_scl_from_venc(infinity6c_state_t *st, int chn)
  *
  * The port has to be read before the unbind, which forgets it. A no-op unless
  * the channel owns one, so it is safe to call on every teardown path.
+ *
+ * Both ends are normally at rest here. A port MI would not stop earlier still
+ * feeds a receiving encoder, so it is tried again before the unbind: the port,
+ * then the encoder. The release goes on even if MI refuses once more.
  */
 static void i6c_enc_release_own_port(infinity6c_state_t *st, int chn)
 {
@@ -791,6 +823,11 @@ static void i6c_enc_release_own_port(infinity6c_state_t *st, int chn)
     if (!enc->owns_port)
         return;
 
+    i6c_fs_disable_port(st, port);
+    if (enc->receiving) {
+        st->venc.stop_recv(enc->device, (unsigned int)chn);
+        enc->receiving = false;
+    }
     i6c_unbind_scl_from_venc(st, chn);
     i6c_fs_release_port(st, port);
     enc->owns_port = false;
@@ -944,6 +981,26 @@ int hal_enc_register_channel(void *ctx, int grp, int chn)
     HAL_LOG_INFO("infinity6c: venc chn %d takes SCL port %d for snapshots, %ux%u at %u fps", chn,
                  port, enc->width, enc->height, snap_fps);
 
+    /*
+     * Then put the leg to rest: rvd treats an on-demand JPEG channel as stopped
+     * until a reader comes (rvd_stream_start leaves it unstarted, and its frame
+     * loop calls enc_start and enc_stop around readers), but the bind above has
+     * it receiving and the port producing. Left so, the scaler writes the port
+     * at the sensor rate and MI throws away all but the bind's share of it (see
+     * i6c_fs_disable_port). The bind stays; hal_enc_start enables the port
+     * again, and a channel rvd runs continuously gets that call at stream start.
+     *
+     * The port first, as in hal_enc_stop: one left producing while its encoder
+     * stops strands a task (i6c_teardown_all). A port that would not stop, which
+     * i6c_fs_disable_port logs, keeps its consumer for the same reason.
+     */
+    if (i6c_fs_disable_port(st, port) == RSS_OK && enc->receiving) {
+        ret = st->venc.stop_recv(enc->device, (unsigned int)chn);
+        enc->receiving = false;
+        if (ret)
+            HAL_LOG_WARN("MI_VENC_StopRecvPic(chn %d) failed: %d", chn, ret);
+    }
+
     return RSS_OK;
 }
 
@@ -1095,9 +1152,10 @@ int hal_enc_create_channel(void *ctx, int chn, const rss_video_config_t *cfg)
         return ret;
 
     /*
-     * The first H.26x channel on an engine takes the SCL ring; a later one reads
-     * frames from DRAM instead, because the SCL channel drives one ring consumer
-     * at a time and a second ring bind is refused. JPEG is always frame-based and
+     * The first H.26x channel on an engine takes the SCL ring; a later one cascades
+     * off it, or with RSS_I6C_SUB_SOURCE=port reads frames from DRAM, because the
+     * SCL channel drives one ring consumer at a time and a second ring bind is
+     * refused. JPEG is always frame-based and
      * never takes the ring. Decided before the pool because the two go together:
      * the VENC ring pool is what a ring-fed channel reads from, and a frame-fed one
      * takes its frames from the SCL output port's pool instead. Creating a ring
@@ -1184,13 +1242,13 @@ int hal_enc_destroy_channel(void *ctx, int chn)
 
     if (enc->frame_held)
         st->venc.release_stream(enc->device, (unsigned int)chn, &enc->strm);
+    /* Stops and gives back a snapshot channel's own port; no-op for a video channel. */
+    i6c_enc_release_own_port(st, chn);
     if (enc->receiving)
         st->venc.stop_recv(enc->device, (unsigned int)chn);
     if (enc->fd >= 0)
         st->venc.close_fd(enc->device, (unsigned int)chn);
 
-    /* Gives back a snapshot channel's own port; no-op for a video channel. */
-    i6c_enc_release_own_port(st, chn);
     i6c_unbind_scl_from_venc(st, chn);
     st->venc.destroy_chn(enc->device, (unsigned int)chn);
 
@@ -1223,16 +1281,15 @@ int hal_enc_start(void *ctx, int chn)
 
     /*
      * A snapshot channel is started only when a reader comes, and what it hands
-     * out first is not what it sees now. The channel is already receiving from
-     * its creation (StartRecvPic comes before the bind), and rvd's on-demand loop
-     * only stops a channel it has started itself, so after every rvd start the
-     * encoder runs until its output queue is full and then holds three frames
-     * stamped at the stack's start, 1 s apart -- the first taken before the
-     * tuning and the 3DNR had settled, its bright areas broken into blotches
-     * (a deployed unit, 2026-11-21: a 4K JPEG of 1.67 MB against 0.55 MB, on a
-     * request 30 s after start). The first wake handed those out before any
-     * live frame. So every start, whether it starts the channel or finds it
-     * running, marks the time, and hal_enc_get_frame drops what is older.
+     * out first need not be what it sees now: its output queue can hold frames
+     * from before it was last stopped. When registration left the channel
+     * receiving, that was three frames from the stack's start, the first taken
+     * before the tuning and the 3DNR had settled, its bright areas broken into
+     * blotches (a deployed unit, 2026-11-21: a 4K JPEG of 1.67 MB against 0.55 MB,
+     * on a request 30 s after start). It now rests from registration on, but a
+     * frame taken before it stopped, there or in hal_enc_stop, can still be
+     * queued. So every start marks the time, and hal_enc_get_frame drops what is
+     * older.
      */
     enc->fresh_from_pts = 0;
     enc->stale_drops = 0;
@@ -1240,14 +1297,22 @@ int hal_enc_start(void *ctx, int chn)
         st->sys.get_cur_pts(I6C_SOC_ID, &enc->fresh_from_pts) != 0)
         enc->fresh_from_pts = 0;
 
-    if (enc->receiving)
-        return RSS_OK;
-
-    if ((ret = st->venc.start_recv(enc->device, (unsigned int)chn)) != 0) {
-        HAL_LOG_ERR("MI_VENC_StartRecvPic(chn %d) failed: %d", chn, ret);
-        return RSS_ERR_IO;
+    if (!enc->receiving) {
+        if ((ret = st->venc.start_recv(enc->device, (unsigned int)chn)) != 0) {
+            HAL_LOG_ERR("MI_VENC_StartRecvPic(chn %d) failed: %d", chn, ret);
+            return RSS_ERR_IO;
+        }
+        enc->receiving = true;
     }
-    enc->receiving = true;
+
+    /*
+     * A snapshot channel's port rests while nobody reads (hal_enc_register_channel)
+     * and comes back here, after the consumer is receiving: the order the bind
+     * itself was made in.
+     */
+    if (enc->owns_port && enc->src_port >= 0 &&
+        (ret = i6c_fs_enable_port(st, enc->src_port)) != RSS_OK)
+        return ret;
 
     return RSS_OK;
 }
@@ -1260,6 +1325,15 @@ int hal_enc_stop(void *ctx, int chn)
     I6C_ENTER(ctx, chn, st);
 
     enc = &st->enc[chn];
+
+    /*
+     * The producer first, so a snapshot port stops writing before its consumer
+     * goes. A port that would not stop keeps its consumer.
+     */
+    if (enc->owns_port && enc->src_port >= 0 &&
+        (ret = i6c_fs_disable_port(st, enc->src_port)) != RSS_OK)
+        return ret;
+
     if (!enc->receiving)
         return RSS_OK;
 
@@ -1643,8 +1717,10 @@ void i6c_teardown_all(infinity6c_state_t *st)
 
         if (enc->frame_held)
             st->venc.release_stream(enc->device, (unsigned int)i, &enc->strm);
-        if (enc->receiving)
+        if (enc->receiving) {
             st->venc.stop_recv(enc->device, (unsigned int)i);
+            enc->receiving = false;
+        }
         if (enc->fd >= 0)
             st->venc.close_fd(enc->device, (unsigned int)i);
 
