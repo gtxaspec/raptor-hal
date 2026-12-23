@@ -105,22 +105,21 @@ static int g_disable_port_ret;
 
 static void trace(const char *fmt, ...);
 
-int i6c_fs_spare_port(const infinity6c_state_t *st, unsigned int width)
+int i6c_fs_take_port(infinity6c_state_t *st, unsigned short width, unsigned short height,
+                     mi3_pixel_format_t pixfmt, bool highest)
 {
     (void)st;
-    (void)width;
-    return g_spare_port;
-}
-
-int i6c_fs_snapshot_port(infinity6c_state_t *st, int port, unsigned short width,
-                         unsigned short height, mi3_pixel_format_t pixfmt)
-{
-    (void)st;
-    (void)port;
     (void)width;
     (void)height;
     (void)pixfmt;
-    return RSS_OK;
+    (void)highest;
+    return g_spare_port >= 0 ? g_spare_port : RSS_ERR_BUSY;
+}
+
+void i6c_raw_close(infinity6c_state_t *st, int chn)
+{
+    (void)st;
+    trace("raw_close(%d)", chn);
 }
 
 int i6c_fs_port_ifc(infinity6c_state_t *st, int port)
@@ -588,8 +587,10 @@ static void test_the_full_teardown_still_unhooks_first(void)
     bring_up_both(&ctx, &st);
     trace_reset();
 
+    st.raw.chn = 1;
     i6c_teardown_all(&st);
 
+    CHECK(at("raw_close(1)") >= 0, "a raw frame reader is closed, got:\n%s", g_trace);
     CHECK(at("unbind(venc0:0.0->venc0:1)") >= 0, "the sub must be unbound, got:\n%s", g_trace);
     CHECK(at("unbind(venc0:0.0->venc0:1)") < at("destroy_chn(0,0)"),
           "the sub is unbound before the main is destroyed, got:\n%s", g_trace);
