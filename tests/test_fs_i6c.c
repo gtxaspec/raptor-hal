@@ -390,6 +390,37 @@ static void test_starting_a_cascade_sub_leaves_its_snapshot_port_at_rest(void)
     CHECK(g_port_enables == 1 && st.fs[1].enabled, "and then it runs (%d calls)", g_port_enables);
 }
 
+static int g_port_disables;
+static int g_port_disable_ret;
+
+static int fake_scl_disable_port(unsigned int device, unsigned int channel, unsigned int port)
+{
+    (void)device;
+    (void)channel;
+    (void)port;
+    g_port_disables++;
+    return g_port_disable_ret;
+}
+
+/* A port MI refuses to stop still produces: it stays recorded so, and the next call tries again. */
+static void test_a_port_that_would_not_stop_is_tried_again(void)
+{
+    static infinity6c_state_t st;
+
+    memset(&st, 0, sizeof(st));
+    st.scl.disable_port = fake_scl_disable_port;
+    st.fs[1].enabled = true;
+    g_port_disables = 0;
+
+    g_port_disable_ret = -1;
+    CHECK(i6c_fs_disable_port(&st, 1) == RSS_ERR_IO, "the refusal is reported");
+    CHECK(st.fs[1].enabled, "the port is still recorded as producing");
+
+    g_port_disable_ret = 0;
+    CHECK(i6c_fs_disable_port(&st, 1) == RSS_OK, "the next call stops it");
+    CHECK(g_port_disables == 2 && !st.fs[1].enabled, "after %d calls", g_port_disables);
+}
+
 /*
  * RSS_I6C_SUB_SOURCE, read by name: only "port" gives the second stream a port of
  * its own; unset, another value or the name before RSS_I6C_ keeps the cascade. A
@@ -577,6 +608,7 @@ int main(void)
     test_ring_refuses_other_values();
     test_ring_pool_failure_is_reported();
     test_starting_a_cascade_sub_leaves_its_snapshot_port_at_rest();
+    test_a_port_that_would_not_stop_is_tried_again();
     test_a_borrowed_port_is_not_this_channel();
     test_a_third_stream_does_not_take_the_subs_port();
     test_the_sub_source_comes_from_its_variable();

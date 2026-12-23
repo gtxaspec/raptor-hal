@@ -1263,11 +1263,12 @@ int i6c_fs_disable_port(infinity6c_state_t *st, int port)
         return RSS_OK;
 
     ret = st->scl.disable_port(I6C_DEV_ID(I6C_SCL_DEV), I6C_SCL_CHN, (unsigned int)port);
-    st->fs[port].enabled = false;
     if (ret) {
+        /* Still recorded as producing, so the next stop or the teardown tries again. */
         HAL_LOG_ERR("MI_SCL_DisableOutputPort(%d) failed: %d", port, ret);
         return RSS_ERR_IO;
     }
+    st->fs[port].enabled = false;
 
     return RSS_OK;
 }

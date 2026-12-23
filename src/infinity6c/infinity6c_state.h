@@ -284,7 +284,8 @@ typedef struct {
      * Whether this channel holds the SCL output ring. The first H.26x channel on
      * the codec engine takes it (SCL port -> VENC main, HW_RING); a later H.26x
      * channel is a sub that cascades off the main in VENC rather than binding SCL
-     * again, and JPEG is frame-based off its own port. See i6c_bind_scl_to_venc.
+     * again (with RSS_I6C_SUB_SOURCE=port it has an SCL port of its own), and JPEG
+     * is frame-based off its own port. See i6c_bind_scl_to_venc.
      */
     bool uses_ring;
 

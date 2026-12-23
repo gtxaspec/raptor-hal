@@ -99,11 +99,17 @@ void i6c_set_output_depth(infinity6c_state_t *st, mi3_module_t mod, unsigned int
     (void)max;
 }
 
+/* No spare port unless a test names one, and what stopping it returns. */
+static int g_spare_port = -1;
+static int g_disable_port_ret;
+
+static void trace(const char *fmt, ...);
+
 int i6c_fs_spare_port(const infinity6c_state_t *st, unsigned int width)
 {
     (void)st;
     (void)width;
-    return -1;
+    return g_spare_port;
 }
 
 int i6c_fs_snapshot_port(infinity6c_state_t *st, int port, unsigned short width,
@@ -127,15 +133,15 @@ int i6c_fs_port_ifc(infinity6c_state_t *st, int port)
 int i6c_fs_enable_port(infinity6c_state_t *st, int port)
 {
     (void)st;
-    (void)port;
+    trace("enable_port(%d)", port);
     return RSS_OK;
 }
 
 int i6c_fs_disable_port(infinity6c_state_t *st, int port)
 {
     (void)st;
-    (void)port;
-    return RSS_OK;
+    trace("disable_port(%d)", port);
+    return g_disable_port_ret;
 }
 
 void i6c_fs_release_port(infinity6c_state_t *st, int port)
@@ -245,10 +251,12 @@ static int fake_start_recv(unsigned int device, unsigned int channel)
     return 0;
 }
 
+static int g_stop_recv_ret;
+
 static int fake_stop_recv(unsigned int device, unsigned int channel)
 {
     trace("stop_recv(%u,%u)", device, channel);
-    return 0;
+    return g_stop_recv_ret;
 }
 
 static int fake_close_fd(unsigned int device, unsigned int channel)
@@ -340,6 +348,9 @@ static void reset(infinity6c_state_t *st, rss_hal_ctx_t *ctx)
     g_bind_ret = 0;
     g_refuse_cascade = 0;
     g_binds = 0;
+    g_spare_port = -1;
+    g_disable_port_ret = RSS_OK;
+    g_stop_recv_ret = 0;
     trace_reset();
     log_reset();
 }
@@ -611,6 +622,95 @@ static void test_a_jpeg_channel_is_not_a_sub(void)
     CHECK(!st.enc[2].cascade_pending, "the JPEG channel is not waiting for a main");
 }
 
+/* The main, and a JPEG channel registered into its group on a port of its own. */
+static void bring_up_snapshot(rss_hal_ctx_t *ctx, infinity6c_state_t *st)
+{
+    rss_video_config_t cfg = video_cfg(1920, 1080);
+
+    bring_up_stream(ctx, st, 0, 1920, 1080);
+    cfg.codec = RSS_CODEC_JPEG;
+    assert(hal_enc_create_channel(ctx, 2, &cfg) == RSS_OK);
+    g_spare_port = 1;
+    trace_reset();
+    CHECK(hal_enc_register_channel(ctx, 0, 2) == RSS_OK, "the snapshot channel registers");
+}
+
+/*
+ * Registering leaves the snapshot leg at rest, and gets there port first: a
+ * port still producing into a stopped encoder strands the task that
+ * i6c_teardown_all describes.
+ */
+static void test_a_registered_snapshot_rests_port_first(void)
+{
+    infinity6c_state_t st;
+    rss_hal_ctx_t ctx;
+
+    reset(&st, &ctx);
+    bring_up_snapshot(&ctx, &st);
+    CHECK(at("disable_port(1)") >= 0 && at("stop_recv(8,2)") >= 0, "both ends rest, got:\n%s",
+          g_trace);
+    CHECK(at("disable_port(1)") < at("stop_recv(8,2)"), "the port stops first, got:\n%s", g_trace);
+    CHECK(!st.enc[2].receiving, "the channel is stopped");
+
+    trace_reset();
+    CHECK(hal_enc_start(&ctx, 2) == RSS_OK, "a reader starts it");
+    CHECK(at("start_recv(8,2)") >= 0 && at("start_recv(8,2)") < at("enable_port(1)"),
+          "the encoder first, then the port, got:\n%s", g_trace);
+
+    /* A port that will not stop keeps its consumer. */
+    reset(&st, &ctx);
+    g_disable_port_ret = RSS_ERR_IO;
+    bring_up_snapshot(&ctx, &st);
+    CHECK(at("stop_recv(8,2)") < 0, "the encoder keeps receiving, got:\n%s", g_trace);
+    CHECK(st.enc[2].receiving, "and is recorded as receiving");
+    trace_reset();
+    CHECK(hal_enc_stop(&ctx, 2) == RSS_ERR_IO, "a later stop reports the same refusal");
+    CHECK(at("stop_recv(8,2)") < 0 && st.enc[2].receiving, "and keeps the consumer too, got:\n%s",
+          g_trace);
+    g_disable_port_ret = RSS_OK;
+    CHECK(hal_enc_stop(&ctx, 2) == RSS_OK, "once the port stops, so does the channel");
+    CHECK(at("stop_recv(8,2)") >= 0 && !st.enc[2].receiving, "got:\n%s", g_trace);
+
+    /* Given back after a refusal, with no stop in between as rvd does: both ends stop first. */
+    reset(&st, &ctx);
+    g_disable_port_ret = RSS_ERR_IO;
+    bring_up_snapshot(&ctx, &st);
+    g_disable_port_ret = RSS_OK;
+    trace_reset();
+    CHECK(hal_enc_unregister_channel(&ctx, 2) == RSS_OK, "unregistering it");
+    CHECK(at("disable_port(1)") >= 0 && at("disable_port(1)") < at("stop_recv(8,2)") &&
+              at("stop_recv(8,2)") < at("unbind("),
+          "the port, the encoder, the unbind, got:\n%s", g_trace);
+    CHECK(!st.enc[2].receiving && !st.enc[2].owns_port, "nothing is left running");
+
+    /* Destroyed without unregistering, the order is the same. */
+    reset(&st, &ctx);
+    g_disable_port_ret = RSS_ERR_IO;
+    bring_up_snapshot(&ctx, &st);
+    g_disable_port_ret = RSS_OK;
+    trace_reset();
+    CHECK(hal_enc_destroy_channel(&ctx, 2) == RSS_OK, "destroying it");
+    CHECK(at("disable_port(1)") >= 0 && at("disable_port(1)") < at("stop_recv(8,2)") &&
+              at("stop_recv(8,2)") < at("unbind(") && at("unbind(") < at("destroy_chn(8,2)"),
+          "the port, the encoder, the unbind, the channel, got:\n%s", g_trace);
+
+    /* A full teardown stops it once. */
+    reset(&st, &ctx);
+    bring_up_snapshot(&ctx, &st);
+    CHECK(hal_enc_start(&ctx, 2) == RSS_OK, "a reader starts it");
+    trace_reset();
+    i6c_teardown_all(&st);
+    CHECK(at("stop_recv(8,2)") >= 0 &&
+              !strstr(strstr(g_trace, "stop_recv(8,2)") + 1, "stop_recv(8,2)"),
+          "one stop, got:\n%s", g_trace);
+
+    /* A stop MI refuses is logged. */
+    reset(&st, &ctx);
+    g_stop_recv_ret = -1;
+    bring_up_snapshot(&ctx, &st);
+    CHECK(strstr(g_log, "StopRecvPic(chn 2) failed") != NULL, "it is named, got:\n%s", g_log);
+}
+
 /*
  * The cascade only scales down. A sub larger than its main is a bind MI takes
  * and does not honour -- measured on an SSC377QE, where a main dropped to
@@ -831,6 +931,7 @@ int main(void)
     test_a_refused_cascade_does_not_take_the_main_down();
     test_the_full_teardown_still_unhooks_first();
     test_a_jpeg_channel_is_not_a_sub();
+    test_a_registered_snapshot_rests_port_first();
     test_a_sub_larger_than_its_main_says_so();
     test_rc_modes_use_the_drivers_numbering();
     test_qp_bounds_are_not_inverted();
