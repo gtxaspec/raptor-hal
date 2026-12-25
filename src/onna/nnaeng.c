@@ -426,6 +426,22 @@ static void put_f(const struct nna_be *be, const uint8_t *px, int npx)
 	put_f_at(be, px, npx, 0);
 }
 
+/* QSUM requant: venus's values (shift 0, 8-bit outputs), set before the W */
+static void bt_regs(const struct nna_be *be)
+{
+	be->rwr(be->ctx, R_QSH, 0);
+	be->rwr(be->ctx, R_OBIT, 3);
+}
+
+/* nob blocks of B and T into BT RAM from row 0 (0x5e): as venus, after the W and NNCMD 0x60 */
+static void put_bt(const struct nna_be *be, const struct nna_rq *rq, int nob)
+{
+	be->rwr(be->ctx, R_BTWR, 0);
+	for (int ob = 0; ob < nob; ob++)
+		for (int i = 0; i < 4; i++)
+			be->dwr(be->ctx, 0x40, (const uint8_t *)(rq->bt + 64 * ob) + 64 * i);
+}
+
 static int stem(const struct nna_be *be, const uint8_t *in, int H, int W, const struct nna_node *nd,
 		int32_t *S, const struct nna_rq *rq, int OH, int OW)
 {
@@ -444,6 +460,8 @@ static int stem(const struct nna_be *be, const uint8_t *in, int H, int W, const 
 	be->rwr(be->ctx, R_STRIDE, 0x11);		/* sx 2 (sy 2 as venus; one row) */
 	be->rwr(be->ctx, R_PITCH, PITCH);
 	be->rwr(be->ctx, R_PLANE, PITCH);
+	if (rq && rq->bt)
+		bt_regs(be);
 	if (!wcache[nd->rec]) {		/* variant v (r = 2v): groups kx 0..5 = entries 0..23 */
 		if (!(wcache[nd->rec] = malloc(3 * 6 * 1024)))
 			ERR("out of memory");
@@ -479,6 +497,8 @@ static int stem(const struct nna_be *be, const uint8_t *in, int H, int W, const 
 		be->rwr(be->ctx, R_WWR, 0);
 		put_entries(be, wcache[nd->rec] + (long)(r / 2) * 6 * 1024, 24);
 		arm(be);
+		if (rq && rq->bt && !oy)
+			put_bt(be, rq, 1);
 		for (int ky = oy ? 4 : 0; ky < 6 && !(prof() & 16); ky++) {
 			int y = 2 * oy - 2 + ky;
 			uint32_t *d = (uint32_t *)__builtin_assume_aligned(strip + 2 * 32, 32) + ((y % 6 + 6) % 6);
@@ -614,8 +634,7 @@ int nna_conv(const struct nna_be *be, const uint8_t *in, int H, int W, int C, in
 	if (rq && rq->bt) {
 		if (nob > 64)
 			ERR("%d BT blocks", nob);
-		be->rwr(be->ctx, R_QSH, 0);		/* venus's values: shift 0, 8-bit outputs */
-		be->rwr(be->ctx, R_OBIT, 3);
+		bt_regs(be);
 	}
 
 	if (!wcache[nd->rec]) {
@@ -658,12 +677,8 @@ int nna_conv(const struct nna_be *be, const uint8_t *in, int H, int W, int C, in
 		be->rwr(be->ctx, R_WWR, 0);
 		put_entries(be, wcache[nd->rec] + (long)ob0 * gper * 1024, nb * gper * 4);
 		arm(be);
-		if (rq && rq->bt) {	/* as venus: after the W and NNCMD 0x60, from BT row 0 (0x5e) */
-			be->rwr(be->ctx, R_BTWR, 0);
-			for (int ob = 0; ob < nob; ob++)
-				for (int i = 0; i < 4; i++)
-					be->dwr(be->ctx, 0x40, (const uint8_t *)(rq->bt + 64 * ob) + 64 * i);
-		}
+		if (rq && rq->bt)
+			put_bt(be, rq, nob);
 		for (int wy = 0; wy < OH; wy += TR)
 			for (int wx = 0; wx < OW; wx += TC) {
 				int y0 = wy * st - pd, x0 = wx * st - pd;
