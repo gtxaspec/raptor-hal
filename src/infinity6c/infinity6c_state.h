@@ -272,7 +272,8 @@ typedef struct {
 typedef struct {
     int depth;
     int chn;
-    int port; /* the SCL output port taken for it */
+    int port;    /* the SCL output port they come from */
+    bool shared; /* the stream's own port (RSS_I6C_SUB_SOURCE=port), not one taken for it */
     int fd;
     unsigned short width;
     unsigned short height;

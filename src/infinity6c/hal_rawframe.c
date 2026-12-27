@@ -2,17 +2,21 @@
  * hal_rawframe.c -- raw NV12 frames of the sub stream for a reader in this
  * process (rvd's nn ring and its save command)
  *
- * The sub stream is a VENC cascade off the main one and holds no SCL port, so
- * its frames come from a spare port set to its size, taken when the frame depth
- * goes above 0 and given back at 0. The main stream's port feeds the encoder's
- * ring compressed and has no readable frames: it answers RSS_ERR_NOTSUP.
+ * As a VENC cascade off the main one the sub stream holds no SCL port, so its
+ * frames come from a spare port set to its size, taken when the frame depth goes
+ * above 0 and given back at 0. With RSS_I6C_SUB_SOURCE=port it has a port of its
+ * own, which feeds the encoder whole uncompressed frames, and the reader shares
+ * those: no second port and no more buffers. The main stream's port feeds the
+ * encoder's ring compressed and has no readable frames: it answers
+ * RSS_ERR_NOTSUP.
  *
  * One channel, one frame at a time. The calls for a channel come from one
  * thread, as rvd makes them; opening and closing are safe against another
  * channel's (raw_lock), and taking the port against a snapshot's
  * (i6c_fs_take_port).
  *
- * An open reader keeps the depth it was opened with.
+ * An open reader keeps the depth it was opened with. On a stream's own port a
+ * depth above 1, which rvd does not ask for, is 1 again once the stream restarts.
  *
  * Copyright (C) 2026 Thingino Project
  * SPDX-License-Identifier: MIT
@@ -74,9 +78,11 @@ static void raw_close(infinity6c_state_t *st, int chn)
         st->sys.put_buf(raw->handle);
     if (raw->fd >= 0)
         st->sys.close_fd(raw->fd);
+    /* The stream's own port goes on feeding its encoder. */
     i6c_set_output_depth(st, MI3_MODULE_ID_SCL, I6C_SCL_DEV, I6C_SCL_CHN, (unsigned int)raw->port,
                          0, 3);
-    i6c_fs_release_port(st, raw->port);
+    if (!raw->shared)
+        i6c_fs_release_port(st, raw->port);
     free(raw->packed);
     memset(raw, 0, sizeof(*raw));
 }
@@ -91,7 +97,9 @@ void i6c_raw_close(infinity6c_state_t *st, int chn)
 static int raw_open(infinity6c_state_t *st, int chn, int depth)
 {
     infinity6c_raw_t *raw = &st->raw;
-    unsigned short w = st->fs[chn].sub_w, h = st->fs[chn].sub_h;
+    int own = st->fs_port_of[chn];
+    unsigned short w = own >= 0 ? st->fs[own].width : st->fs[chn].sub_w;
+    unsigned short h = own >= 0 ? st->fs[own].height : st->fs[chn].sub_h;
     mi3_chn_port_t port;
     int ret;
 
@@ -99,15 +107,18 @@ static int raw_open(infinity6c_state_t *st, int chn, int depth)
         return raw->chn == chn ? RSS_OK : RSS_ERR_BUSY;
     if (!w || !h || w % 2 || h % 2)
         return RSS_ERR_INVAL;
+    if (own >= 0 && st->fs[own].pixfmt != MI3_SYS_PIXEL_FRAME_YUV_SEMIPLANAR_420)
+        return RSS_ERR_NOTSUP;
 
     /* From the top: the low ports are the ones wide enough for a full-size snapshot. */
-    ret = i6c_fs_take_port(st, w, h, MI3_SYS_PIXEL_FRAME_YUV_SEMIPLANAR_420, true);
+    ret = own >= 0 ? own : i6c_fs_take_port(st, w, h, MI3_SYS_PIXEL_FRAME_YUV_SEMIPLANAR_420, true);
     if (ret < 0) {
         HAL_LOG_ERR("fs chn %d: no SCL output port for %ux%u raw frames: %d", chn, w, h, ret);
         return ret;
     }
     raw->chn = chn;
     raw->port = ret;
+    raw->shared = own >= 0;
     raw->depth = depth;
     raw->width = w;
     raw->height = h;
@@ -119,9 +130,10 @@ static int raw_open(infinity6c_state_t *st, int chn, int depth)
     }
 
     /* The reader's frames plus two for the scaler to go on writing. Without the
-     * depth no frame ever reaches a reader, so here a refusal is an error. */
+     * depth no frame ever reaches a reader, so here a refusal is an error. A
+     * shared port is started and stopped with its stream, not from here. */
     port = raw_port(raw);
-    ret = i6c_fs_enable_port(st, raw->port);
+    ret = raw->shared ? RSS_OK : i6c_fs_enable_port(st, raw->port);
     if (ret == RSS_OK) {
         ret = st->sys.get_fd(&port, &raw->fd);
         if (ret == 0 && raw->fd < 0)
@@ -136,8 +148,8 @@ static int raw_open(infinity6c_state_t *st, int chn, int depth)
         raw_close(st, chn);
         return RSS_ERR_IO;
     }
-    HAL_LOG_INFO("infinity6c: fs chn %d takes SCL port %d for %ux%u raw frames", chn, raw->port, w,
-                 h);
+    HAL_LOG_INFO("infinity6c: fs chn %d %s SCL port %d for %ux%u raw frames", chn,
+                 raw->shared ? "shares its" : "takes", raw->port, w, h);
     return RSS_OK;
 }
 
@@ -151,8 +163,8 @@ int hal_fs_set_frame_depth(void *ctx, int chn, int depth)
         i6c_raw_close(st, chn);
         return RSS_OK;
     }
-    if (!st->fs[chn].shadow || !st->sys.get_buf || !st->sys.put_buf || !st->sys.get_fd ||
-        !st->sys.close_fd || !st->sys.set_output_depth)
+    if ((!st->fs[chn].shadow && st->fs_port_of[chn] < 0) || !st->sys.get_buf || !st->sys.put_buf ||
+        !st->sys.get_fd || !st->sys.close_fd || !st->sys.set_output_depth)
         return RSS_ERR_NOTSUP;
 
     pthread_mutex_lock(&raw_lock);

@@ -709,8 +709,9 @@ static int scl_disable_port(unsigned int dev, unsigned int chn, unsigned int por
     return 0;
 }
 
-/* The layout rvd builds: a main on port 0 and a sub that cascades off it. */
-static rss_hal_ctx_t *raw_setup(void)
+/* The layout rvd builds: a main on port 0 and a sub, a cascade off it unless
+ * `source` names another RSS_I6C_SUB_SOURCE. */
+static rss_hal_ctx_t *raw_setup_sub(const char *source)
 {
     static infinity6c_state_t st;
     static rss_hal_ctx_t hal;
@@ -762,9 +763,19 @@ static rss_hal_ctx_t *raw_setup(void)
     cfg.scaler.enable = true;
     cfg.scaler.out_width = RAW_W;
     cfg.scaler.out_height = RAW_H;
+    if (source)
+        setenv("RSS_I6C_SUB_SOURCE", source, 1);
     CHECK(hal_fs_create_channel(&hal, 1, &cfg) == RSS_OK, "the sub's channel");
-    CHECK(st.fs[1].shadow, "the sub holds a port");
+    unsetenv("RSS_I6C_SUB_SOURCE");
     return &hal;
+}
+
+static rss_hal_ctx_t *raw_setup(void)
+{
+    rss_hal_ctx_t *hal = raw_setup_sub(NULL);
+
+    CHECK(((infinity6c_state_t *)hal->platform)->fs[1].shadow, "the sub holds a port");
+    return hal;
 }
 
 static void raw_frame_waiting(void)
@@ -1064,6 +1075,106 @@ static void test_raw_follows_the_channel(void)
           "the raw port outlived its channel");
 }
 
+/*
+ * RSS_I6C_SUB_SOURCE=port: the frames are the ones the sub's own port gives its
+ * encoder. With a JPEG on each stream all four ports are in use, so there is no
+ * spare one to take, and closing the reader must leave the stream running.
+ */
+static void test_raw_shares_the_subs_own_port(void)
+{
+    rss_hal_ctx_t *hal = raw_setup_sub("port");
+    infinity6c_state_t *st = hal->platform;
+    rss_frame_info_t info;
+    void *frame = NULL;
+    int depth = -1;
+
+    CHECK(st->fs_port_of[1] == 2 && !st->fs[1].shadow, "the sub is on port %d", st->fs_port_of[1]);
+    /* Opened before the stream runs, the reader does not start it. */
+    CHECK(hal_fs_set_frame_depth(hal, 1, 1) == RSS_OK && g_raw.enabled == 0, "ports %#x",
+          g_raw.enabled);
+    CHECK(hal_fs_set_frame_depth(hal, 1, 0) == RSS_OK, "close");
+    CHECK(hal_fs_enable_channel(hal, 1) == RSS_OK && g_raw.enabled == 1u << 2, "the sub starts");
+    while (i6c_fs_take_port(st, 640, 360, 0, false) >= 0)
+        ;
+
+    for (int i = 0; i < 2; i++) {
+        CHECK(hal_fs_set_frame_depth(hal, 1, 1) == RSS_OK, "open with no spare port");
+        CHECK(hal_fs_get_frame_depth(hal, 1, &depth) == RSS_OK && depth == 1, "depth %d", depth);
+        CHECK(g_raw.depth[2] == 1 && g_raw.depth[3] == 0, "depths %u, %u", g_raw.depth[2],
+              g_raw.depth[3]);
+        raw_frame_waiting();
+        CHECK(hal_fs_get_frame(hal, 1, &frame, &info) == RSS_OK, "get");
+        CHECK(info.width == RAW_W && info.height == RAW_H && info.virt_addr == g_raw.mem, "%ux%u",
+              info.width, info.height);
+        /* Closed with the frame still out the second time. */
+        if (i == 0)
+            CHECK(hal_fs_release_frame(hal, 1, frame) == RSS_OK, "release");
+        CHECK(hal_fs_set_frame_depth(hal, 1, 0) == RSS_OK, "close");
+        CHECK(g_raw.bufs_out == 0 && g_raw.fds_open == 0 && g_raw.depth[2] == 0,
+              "%d buffers, %d fds, depth %u", g_raw.bufs_out, g_raw.fds_open, g_raw.depth[2]);
+        CHECK(g_raw.enabled == 1u << 2 && st->fs[2].enabled && st->fs[2].configured &&
+                  st->fs_port_of[1] == 2,
+              "the sub went with its reader, ports %#x", g_raw.enabled);
+    }
+
+    CHECK(hal_fs_set_frame_depth(hal, 0, 1) == RSS_ERR_NOTSUP, "raw frames of the main");
+    CHECK(hal_fs_set_frame_depth(hal, 2, 1) == RSS_ERR_NOTSUP, "of a channel nobody created");
+
+    CHECK(hal_fs_set_frame_depth(hal, 1, 1) == RSS_OK, "open");
+    st->pipeline_refs = 2;
+    CHECK(hal_fs_destroy_channel(hal, 1) == RSS_OK, "destroy while it is read");
+    CHECK(g_raw.enabled == 0 && g_raw.fds_open == 0 && st->raw.depth == 0,
+          "the reader outlived it");
+}
+
+/* An extra stream has a port of its own while one is free. Without one it is a
+ * cascade, and on the channel whose index is the sub's port it has no size of its
+ * own to read at. */
+static void test_raw_of_an_extra_stream(void)
+{
+    for (int full = 0; full < 2; full++) {
+        rss_hal_ctx_t *hal = raw_setup_sub("port");
+        infinity6c_state_t *st = hal->platform;
+        rss_fs_config_t cfg;
+
+        while (full && i6c_fs_take_port(st, 640, 360, 0, false) >= 0)
+            ;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.width = 640;
+        cfg.height = 352;
+        setenv("RSS_I6C_SUB_SOURCE", "port", 1);
+        CHECK(hal_fs_create_channel(hal, 2, &cfg) == RSS_OK, "the extra stream");
+        unsetenv("RSS_I6C_SUB_SOURCE");
+        CHECK(st->fs_port_of[2] == (full ? -1 : 3), "it is on port %d", st->fs_port_of[2]);
+        CHECK(hal_fs_set_frame_depth(hal, 2, 1) == (full ? RSS_ERR_NOTSUP : RSS_OK), "its frames");
+        CHECK(st->raw.depth == !full && (full || st->raw.port == 3), "read from port %d",
+              st->raw.port);
+        hal_fs_set_frame_depth(hal, 2, 0);
+        CHECK(hal_fs_set_frame_depth(hal, 1, 1) == RSS_OK, "the sub's");
+        hal_fs_set_frame_depth(hal, 1, 0);
+    }
+}
+
+/* A reader that cannot open does not stop the stream it wanted to read. */
+static void test_raw_failures_leave_the_subs_own_port(void)
+{
+    rss_hal_ctx_t *hal = raw_setup_sub("port");
+    infinity6c_state_t *st = hal->platform;
+
+    CHECK(hal_fs_enable_channel(hal, 1) == RSS_OK, "the sub starts");
+    g_raw.fd_ret = -1;
+    CHECK(hal_fs_set_frame_depth(hal, 1, 1) == RSS_ERR_IO, "a port with no descriptor");
+    g_raw.fd_ret = 0;
+    g_raw.depth_ret = -1;
+    CHECK(hal_fs_set_frame_depth(hal, 1, 1) == RSS_ERR_IO, "a refused depth");
+    g_raw.depth_ret = 0;
+    st->fs[2].pixfmt = MI3_SYS_PIXEL_FRAME_YUV_SEMIPLANAR_420_NV21;
+    CHECK(hal_fs_set_frame_depth(hal, 1, 1) == RSS_ERR_NOTSUP, "NV21 frames as NV12");
+    CHECK(g_raw.enabled == 1u << 2 && st->fs[2].enabled && st->fs[2].configured, "ports %#x",
+          g_raw.enabled);
+    CHECK(st->raw.depth == 0 && g_raw.fds_open == 0, "%d descriptors kept", g_raw.fds_open);
+}
+
 int main(void)
 {
     test_unnamed_takes_the_first_that_covers();
@@ -1089,6 +1200,10 @@ int main(void)
     test_the_last_port_goes_to_one_taker();
     test_a_stream_is_made_beside_the_raw_port();
     test_raw_follows_the_channel();
+    test_raw_shares_the_subs_own_port();
+    test_raw_of_an_extra_stream();
+    test_raw_failures_leave_the_subs_own_port();
+
     if (failures) {
         printf("test_fs_i6c: %d failure(s)\n", failures);
         return 1;
