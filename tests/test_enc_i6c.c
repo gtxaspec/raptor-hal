@@ -616,6 +616,43 @@ static void test_a_sub_larger_than_its_main_says_so(void)
 }
 
 /*
+ * The cascade makes a picture at most 2048 wide. MI takes a wider one and the
+ * encoder then stops for every stream, so it must not get as far as MI: no
+ * StartRecvPic and no bind.
+ */
+static void test_a_sub_too_wide_for_the_cascade_is_refused(void)
+{
+    infinity6c_state_t st;
+    rss_hal_ctx_t ctx;
+    rss_video_config_t cfg;
+
+    /* The widest there is, and taller than wide: the limit is not the area. */
+    reset(&st, &ctx);
+    bring_up_stream(&ctx, &st, 0, 3840, 2160);
+    bring_up_stream(&ctx, &st, 1, 2048, 2160);
+    CHECK(st.enc[1].bound && st.enc[1].cascade, "2048 wide cascades");
+    CHECK(strstr(g_log, "is refused") == NULL, "and says nothing, got:\n%s", g_log);
+
+    reset(&st, &ctx);
+    bring_up_stream(&ctx, &st, 0, 3840, 2160);
+    cfg = video_cfg(2064, 1160);
+    CHECK(hal_enc_create_channel(&ctx, 1, &cfg) == RSS_OK, "create chn 1");
+    trace_reset();
+    log_reset();
+    CHECK(i6c_bind_scl_to_venc(&st, 1, 1, 0) == RSS_ERR_INVAL, "2064 wide is refused");
+    CHECK(g_trace[0] == '\0', "before any MI call, got:\n%s", g_trace);
+    CHECK(!st.enc[1].bound && !st.enc[1].cascade && !st.enc[1].receiving, "nothing is recorded");
+    CHECK(strstr(g_log, "venc chn 1 is 2064x1160") && strstr(g_log, "at most 2048 wide"),
+          "the error names the size and the limit, got:\n%s", g_log);
+    CHECK(st.enc[0].bound && st.enc[0].receiving, "the main runs on");
+
+    /* rvd's set-resolution puts the old size back after a refusal. */
+    CHECK(hal_enc_destroy_channel(&ctx, 1) == RSS_OK, "destroy chn 1");
+    bring_up_stream(&ctx, &st, 1, 960, 540);
+    CHECK(st.enc[1].bound && st.enc[1].cascade, "the old size cascades");
+}
+
+/*
  * The rate-mode numbers that go on the wire.
  *
  * This SoC's driver speaks the UBR enum -- H.264 1..6, MJPEG 7..9, H.265 10..14
@@ -728,6 +765,7 @@ int main(void)
     test_the_full_teardown_still_unhooks_first();
     test_a_jpeg_channel_is_not_a_sub();
     test_a_sub_larger_than_its_main_says_so();
+    test_a_sub_too_wide_for_the_cascade_is_refused();
     test_rc_modes_use_the_drivers_numbering();
     test_qp_bounds_are_not_inverted();
 
