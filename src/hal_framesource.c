@@ -11,6 +11,7 @@
  */
 
 #include "hal_internal.h"
+#include "hal_direct.h"
 #include <errno.h>
 
 /* ================================================================
@@ -201,6 +202,14 @@ int hal_fs_disable_channel(void *ctx, int chn)
 
     return ret;
 }
+
+#ifdef PLATFORM_T41
+int hal_fs_check_rotation(void *ctx, int chn, const rss_fs_config_t *cfg, int degrees)
+{
+    (void)ctx;
+    return hal_direct_check_i2d("/sys/module/tx_isp_t41/parameters/direct_mode", chn, cfg, degrees);
+}
+#endif
 
 /* ================================================================
  * hal_fs_set_rotation

@@ -1051,6 +1051,7 @@ const rss_hal_ops_t *hal_v4l2_backend_ops(void)
     ops->fs_set_frame_offset = NULL;
     ops->fs_set_max_delay = NULL;
     ops->fs_set_pool = NULL;
+    ops->fs_check_rotation = NULL;
     ops->fs_set_rotation = NULL;
     ops->fs_snap_frame = NULL;
     ops->isp_osd_create_region = NULL;
