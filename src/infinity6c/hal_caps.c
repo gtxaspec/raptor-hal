@@ -30,6 +30,15 @@ const rss_hal_caps_t i6c_hal_caps = {
     /* AVBR is what the capped and smart modes map onto; see hal_encoder.c. */
     .has_capped_rc = true,
     .has_smart_rc = true,
+    /*
+     * The rate-control extras: MI_VENC_SetRcParam's MaxISize/MaxPSize and I-frame
+     * QP bounds, and MI_VENC_SetSuperFrameCfg. rvd only reports these
+     * (get-enc-caps); the ops are what work, and answer not supported if the
+     * running libmi_venc.so lacks the calls.
+     */
+    .has_max_pic_size = true,
+    .has_super_frame = true,
+    .has_qp_bounds_per_frame = true,
 
     /* ISP: only what hal_isp.c publishes an op for. */
     .has_color2grey = false,
