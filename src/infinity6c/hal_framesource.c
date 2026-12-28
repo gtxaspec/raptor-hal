@@ -1369,7 +1369,9 @@ static void i6c_fs_mark_cascade(infinity6c_state_t *st, int chn)
  * In this mode the main channel's RewindCnt in /proc/mi_modules/mi_venc
  * climbs by one to four a frame. That is normal: the encoder takes one main
  * frame at a time, and MI offers it the next one while the current one is
- * still encoding, then offers it again later. No frame is lost.
+ * still encoding, then offers it again later. The retries lose no frame; a
+ * lap of the main's ring does, and in this mode the default depth can be too
+ * shallow for a large sub or a third stream (i6c_scl_ring_div).
  */
 static bool i6c_sub_from_port(void)
 {

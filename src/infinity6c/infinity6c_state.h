@@ -323,6 +323,11 @@ typedef struct {
      */
     int src_port;
 
+    /* The two rates that bind carries, so that a live change re-issues it only when
+     * one of them moved. See i6c_enc_rebind_fps. */
+    unsigned int bind_src_fps;
+    unsigned int bind_dst_fps;
+
     /*
      * Which codec engine this channel lives on. Not a topology index: H.26x and
      * MJPEG are different devices, so this follows from the codec.

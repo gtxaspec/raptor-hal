@@ -510,7 +510,7 @@ static int hal_bind(void *ctx, const rss_cell_t *src, const rss_cell_t *dst)
         return RSS_ERR_INVAL;
     }
 
-    /* Zero: a video stream is consumed at the rate the pipeline produces. */
+    /* Zero: the pipeline's rate, or the stream's own on a frame-mode port. */
     return i6c_bind_scl_to_venc(st, port, chn, 0);
 }
 

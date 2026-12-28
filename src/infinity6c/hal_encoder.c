@@ -490,6 +490,22 @@ static void i6c_enc_detach_cascade_subs(infinity6c_state_t *st, int main_chn)
 }
 
 /*
+ * i6c_enc_own_fps -- the whole frames a second a channel is configured for, at
+ * least one, and never more than the pipeline delivers. No rate named is all of
+ * them.
+ */
+static unsigned int i6c_enc_own_fps(const infinity6c_state_t *st, const infinity6c_venc_chn_t *enc)
+{
+    unsigned int den = enc->cfg.fps_den ? enc->cfg.fps_den : 1;
+    unsigned int fps = (enc->cfg.fps_num + den / 2) / den;
+
+    if (!enc->cfg.fps_num || fps > st->fps)
+        return st->fps;
+
+    return fps ? fps : 1;
+}
+
+/*
  * i6c_enc_recascade_subs -- give a waiting sub the new main.
  *
  * Called from the ring bind, once the new main is bound and receiving -- the
@@ -547,10 +563,13 @@ static void i6c_enc_recascade_subs(infinity6c_state_t *st, int main_chn)
  * consumer at a time, so a second ring bind is refused outright, and JPEG has no
  * ring mode to begin with.
  *
- * dst_fps is what the destination is asked to consume, and zero means "the same
- * rate the pipeline runs at". A JPEG channel passes its own much lower rate so
- * MI drops the difference in hardware, which is the only pacing this backend
- * has -- the caps block sets no jpeg_pulse, so rvd's duty-cycling is off here.
+ * dst_fps is what the destination is asked to consume, and zero means the
+ * pipeline's rate, or the stream's own on a frame-mode port. A snapshot channel
+ * passes its own much lower rate so MI drops the difference, which is the only
+ * pacing a snapshot has -- the caps block sets no jpeg_pulse, so rvd's
+ * duty-cycling is off here. A video channel on a frame-mode port, MJPEG or H.26x,
+ * is paced the same way, at its configured rate. The binds of the ring and the
+ * cascade carry every frame; the encoder paces a cascade itself.
  */
 int i6c_bind_scl_to_venc(infinity6c_state_t *st, int port, int chn, unsigned int dst_fps)
 {
@@ -716,8 +735,10 @@ int i6c_bind_scl_to_venc(infinity6c_state_t *st, int port, int chn, unsigned int
     }
 
     link = enc->uses_ring ? MI3_SYS_BIND_TYPE_HW_RING : MI3_SYS_BIND_TYPE_FRAME_BASE;
+    if (!dst_fps)
+        dst_fps = enc->uses_ring ? st->fps : i6c_enc_own_fps(st, enc);
 
-    ret = st->sys.bind_ext(I6C_SOC_ID, &src, &dst, st->fps, dst_fps ? dst_fps : st->fps, link, 0);
+    ret = st->sys.bind_ext(I6C_SOC_ID, &src, &dst, st->fps, dst_fps, link, 0);
     if (ret) {
         HAL_LOG_ERR("MI_SYS_BindChnPort2(SCL port %d -> VENC dev %u chn %d) failed: %d", port,
                     enc->device, chn, ret);
@@ -725,13 +746,15 @@ int i6c_bind_scl_to_venc(infinity6c_state_t *st, int port, int chn, unsigned int
     }
     enc->bound = true;
     enc->src_port = port;
+    enc->bind_src_fps = st->fps;
+    enc->bind_dst_fps = dst_fps;
 
     /* A shallow queue on the encoder's output for the packetiser to drain. */
     i6c_set_output_depth(st, MI3_MODULE_ID_VENC, enc->device, (unsigned int)chn, 0, 1, 3);
 
     HAL_LOG_DBG("infinity6c: SCL port %d -> venc dev %u chn %d bound, %s at %u fps", port,
                 enc->device, chn, link == MI3_SYS_BIND_TYPE_HW_RING ? "ring" : "frame-base",
-                dst_fps ? dst_fps : st->fps);
+                dst_fps);
 
     /*
      * A sub left waiting when the previous main was destroyed gets this one. Last,
@@ -740,6 +763,51 @@ int i6c_bind_scl_to_venc(infinity6c_state_t *st, int port, int chn, unsigned int
      */
     if (enc->uses_ring)
         i6c_enc_recascade_subs(st, chn);
+
+    return RSS_OK;
+}
+
+/*
+ * i6c_enc_rebind_fps -- move a bound frame-mode video channel to its new rate.
+ *
+ * MI_SYS_BindChnPort2 on a pair that is already bound, with the same link type,
+ * only resets the two rates (MI SYS API, section 2.4.2), so nothing is stopped or unbound.
+ * A ring and a cascade have no rate of their own, and a snapshot keeps the one it
+ * was registered with. A video stream coded as MJPEG is on the same device as a
+ * snapshot, but does not own its port.
+ */
+static int i6c_enc_rebind_fps(infinity6c_state_t *st, int chn)
+{
+    infinity6c_venc_chn_t *enc = &st->enc[chn];
+    unsigned int fps = i6c_enc_own_fps(st, enc);
+    mi3_chn_port_t src;
+    mi3_chn_port_t dst;
+    int ret;
+
+    if (!enc->bound || enc->cascade || enc->uses_ring || enc->owns_port)
+        return RSS_OK;
+    if (enc->bind_src_fps == st->fps && enc->bind_dst_fps == fps)
+        return RSS_OK;
+
+    memset(&src, 0, sizeof(src));
+    memset(&dst, 0, sizeof(dst));
+    src.mod_id = MI3_MODULE_ID_SCL;
+    src.dev_id = I6C_SCL_DEV;
+    src.chn_id = I6C_SCL_CHN;
+    src.port_id = (unsigned int)enc->src_port;
+    dst.mod_id = MI3_MODULE_ID_VENC;
+    dst.dev_id = enc->device;
+    dst.chn_id = (unsigned int)chn;
+    dst.port_id = 0;
+
+    ret = st->sys.bind_ext(I6C_SOC_ID, &src, &dst, st->fps, fps, MI3_SYS_BIND_TYPE_FRAME_BASE, 0);
+    if (ret) {
+        HAL_LOG_ERR("MI_SYS_BindChnPort2(venc chn %d, %u of %u fps) failed: %d", chn, fps, st->fps,
+                    ret);
+        return RSS_ERR_IO;
+    }
+    enc->bind_src_fps = st->fps;
+    enc->bind_dst_fps = fps;
 
     return RSS_OK;
 }
@@ -887,7 +955,7 @@ int hal_enc_destroy_group(void *ctx, int grp)
  * same shape works.
  *
  * A port of its own is also what buys the frame pacing, since the bind carries a
- * destination rate and MI drops the difference in hardware -- the caps block
+ * destination rate and MI drops the difference -- the caps block
  * sets no jpeg_pulse, so rvd's own duty-cycling is off on this part.
  *
  * Which port it can have is not a free choice: the narrow scalers behind ports 2
@@ -1210,7 +1278,7 @@ int hal_enc_create_channel(void *ctx, int chn, const rss_video_config_t *cfg)
      * JPEG stream -- which hal_enc_register_channel serves instead. Binding at
      * creation would double-bind the first case and bind an unconfigured port in
      * the second, and MI_SYS_BindChnPort2 requires that neither end already be
-     * bound.
+     * bound, unless it is the same pair again (i6c_enc_rebind_fps).
      */
     HAL_LOG_INFO("infinity6c: venc chn %d created on dev %u, %ux%u", chn, device, cfg->width,
                  cfg->height);
@@ -1296,6 +1364,15 @@ int hal_enc_start(void *ctx, int chn)
     if (enc->device == MI3_VENC_DEV_JPEG && st->sys.get_cur_pts &&
         st->sys.get_cur_pts(I6C_SOC_ID, &enc->fresh_from_pts) != 0)
         enc->fresh_from_pts = 0;
+
+    /*
+     * The sensor's rate can have moved while nobody read the channel: rvd sends a
+     * new rate to running streams only. A bind left at 10 of 10 fps passes every
+     * frame once the sensor is back at 30. An on-demand stream receives from its
+     * bind on, before rvd first starts it, so this does not ask whether it does.
+     * If MI refuses, it is logged and the stream runs on the old bind.
+     */
+    (void)i6c_enc_rebind_fps(st, chn);
 
     if (!enc->receiving) {
         if ((ret = st->venc.start_recv(enc->device, (unsigned int)chn)) != 0) {
@@ -1621,14 +1698,28 @@ int hal_enc_set_gop(void *ctx, int chn, uint32_t gop_length)
 
 int hal_enc_set_fps(void *ctx, int chn, uint32_t fps_num, uint32_t fps_den)
 {
+    uint32_t old_num;
+    uint32_t old_den;
+    int ret;
+
     I6C_ENTER(ctx, chn, st);
 
     if (!fps_num || !fps_den)
         return RSS_ERR_INVAL;
+    old_num = st->enc[chn].cfg.fps_num;
+    old_den = st->enc[chn].cfg.fps_den;
     st->enc[chn].cfg.fps_num = fps_num;
     st->enc[chn].cfg.fps_den = fps_den;
 
-    return i6c_enc_reapply_rate(st, chn);
+    if ((ret = i6c_enc_reapply_rate(st, chn)) == RSS_OK &&
+        (ret = i6c_enc_rebind_fps(st, chn)) == RSS_OK)
+        return RSS_OK;
+
+    /* Refused: the encoder goes back to the rate its frames still arrive at. */
+    st->enc[chn].cfg.fps_num = old_num;
+    st->enc[chn].cfg.fps_den = old_den;
+    (void)i6c_enc_reapply_rate(st, chn);
+    return ret;
 }
 
 int hal_enc_query(void *ctx, int chn, bool *busy)
