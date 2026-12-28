@@ -771,7 +771,7 @@ static int i6c_link(infinity6c_state_t *st, mi3_module_t src_mod, unsigned int s
  * this chain shows up as ISP output rewinds and a frame rate far below the
  * sensor's. A shallow queue absorbs the jitter. Best-effort: a port that refuses
  * a depth still runs, just without the slack, so the failure is logged and not
- * fatal. Depths (user, buffer): VIF (0,4), the stages below it (1,3).
+ * fatal. Depths (user, buffer): VIF (0,4), below it (1,3), a snapshot port (0,1) to (0,3).
  */
 void i6c_set_output_depth(infinity6c_state_t *st, mi3_module_t mod, unsigned int dev,
                           unsigned int chn, unsigned int port, unsigned int user, unsigned int buf)
@@ -1213,9 +1213,29 @@ int i6c_fs_port_ifc(infinity6c_state_t *st, int port)
     return RSS_OK;
 }
 
+/*
+ * i6c_fs_snapshot_bufs -- how many frames a snapshot port may have in memory.
+ *
+ * The encoder is the port's only reader, so none is kept for a user: MI holds
+ * such a frame until somebody takes it, and nobody does. At 3840x2160 a frame is
+ * 11.9 MiB, and with one held the next found no memory on a 128 MB board: a
+ * reader that stayed got next to no picture.
+ *
+ * As many NV12 frames as fit in 16 MiB, one to three. Three keep up with the
+ * sensor, two give a JPEG at two thirds of its rate and one at a third.
+ */
+static unsigned int i6c_fs_snapshot_bufs(unsigned int width, unsigned int height)
+{
+    unsigned int size = width * height * 3 / 2;
+    unsigned int bufs = size ? 16u * 1024 * 1024 / size : 3;
+
+    return bufs < 1 ? 1 : bufs > 3 ? 3 : bufs;
+}
+
 /* Shared with hal_fs_enable_channel: the same port, reached two ways. */
 int i6c_fs_enable_port(infinity6c_state_t *st, int port)
 {
+    unsigned int user = 1, buf = 3;
     int ret;
 
     /*
@@ -1237,7 +1257,12 @@ int i6c_fs_enable_port(infinity6c_state_t *st, int port)
     st->fs[port].enabled = true;
 
     /* A shallow queue on the port now that it is producing. */
-    i6c_set_output_depth(st, MI3_MODULE_ID_SCL, I6C_SCL_DEV, I6C_SCL_CHN, (unsigned int)port, 1, 3);
+    if (st->fs[port].snapshot) {
+        user = 0;
+        buf = i6c_fs_snapshot_bufs(st->fs[port].width, st->fs[port].height);
+    }
+    i6c_set_output_depth(st, MI3_MODULE_ID_SCL, I6C_SCL_DEV, I6C_SCL_CHN, (unsigned int)port, user,
+                         buf);
 
     return RSS_OK;
 }
@@ -1247,11 +1272,11 @@ int i6c_fs_enable_port(infinity6c_state_t *st, int port)
  *
  * The configuration, the bind and the snapshot mark all stay, so the same port
  * comes back with i6c_fs_enable_port. This is how a snapshot port rests between
- * readers: a frame-base port writes every frame the scaler produces whether or
- * not its consumer takes one, and MI's rate ratio on the bind drops the surplus
- * only after it has been written (a JL12D2, 2026-11-24: a 1280x960 snapshot
- * port written at 19.99 fps, 732 of 743 frames discarded, with the JPEG channel
- * idle on demand -- about 37 MB/s of DRAM writes for nothing).
+ * readers: at rest it holds no memory and writes nothing. While the port kept a
+ * frame for a user it wrote every frame the scaler produces, whatever the rate
+ * ratio on the bind (a JL12D2, 2026-11-24: a 1280x960 snapshot port written at
+ * 19.99 fps, 732 of 743 frames discarded, with the JPEG channel idle on demand).
+ * With none kept it writes what the encoder takes (i6c_fs_snapshot_bufs).
  */
 int i6c_fs_disable_port(infinity6c_state_t *st, int port)
 {

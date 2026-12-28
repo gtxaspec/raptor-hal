@@ -985,10 +985,10 @@ int hal_enc_register_channel(void *ctx, int grp, int chn)
      * Then put the leg to rest: rvd treats an on-demand JPEG channel as stopped
      * until a reader comes (rvd_stream_start leaves it unstarted, and its frame
      * loop calls enc_start and enc_stop around readers), but the bind above has
-     * it receiving and the port producing. Left so, the scaler writes the port
-     * at the sensor rate and MI throws away all but the bind's share of it (see
-     * i6c_fs_disable_port). The bind stays; hal_enc_start enables the port
-     * again, and a channel rvd runs continuously gets that call at stream start.
+     * it receiving and the port producing. Left so, the port writes frames and
+     * holds their memory with nobody to read the JPEG (see i6c_fs_disable_port).
+     * The bind stays; hal_enc_start enables the port again, and a channel rvd
+     * runs continuously gets that call at stream start.
      *
      * The port first, as in hal_enc_stop: one left producing while its encoder
      * stops strands a task (i6c_teardown_all). A port that would not stop, which

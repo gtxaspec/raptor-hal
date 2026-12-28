@@ -335,6 +335,7 @@ static void test_ring_pool_failure_is_reported(void)
  * ================================================================ */
 
 static int g_port_enables;
+static unsigned int g_depth_user, g_depth_buf, g_depth_port;
 
 static int fake_scl_enable_port(unsigned int device, unsigned int channel, unsigned int port)
 {
@@ -349,9 +350,9 @@ static int fake_set_output_depth(unsigned short soc_id, mi3_chn_port_t *port, un
                                  unsigned int buf)
 {
     (void)soc_id;
-    (void)port;
-    (void)user;
-    (void)buf;
+    g_depth_port = port->mod_id == MI3_MODULE_ID_SCL ? port->port_id : ~0u;
+    g_depth_user = user;
+    g_depth_buf = buf;
     return 0;
 }
 
@@ -506,6 +507,44 @@ static void fs_ready(infinity6c_state_t *st, rss_hal_ctx_t *hal)
 }
 
 /*
+ * A snapshot port keeps no frame for a user, and holds as many as fit in 16 MiB,
+ * one to three. A stream's own port keeps one and three.
+ */
+static void test_a_snapshot_port_queues_by_its_size(void)
+{
+    static const struct {
+        unsigned short w, h;
+        unsigned int buf;
+    } sizes[] = {
+        {3840, 2160, 1}, {2736, 2048, 1}, {2720, 2056, 2}, {2592, 1944, 2}, {2560, 1458, 2},
+        {2560, 1456, 3}, {2560, 1440, 3}, {1920, 1080, 3}, {960, 540, 3},
+    };
+    static infinity6c_state_t st;
+    rss_hal_ctx_t hal;
+    size_t i;
+
+    fs_ready(&st, &hal);
+    for (i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        st.fs[1].configured = true;
+        st.fs[1].snapshot = true;
+        st.fs[1].enabled = false;
+        st.fs[1].width = sizes[i].w;
+        st.fs[1].height = sizes[i].h;
+        CHECK(i6c_fs_enable_port(&st, 1) == RSS_OK, "%ux%u starts", sizes[i].w, sizes[i].h);
+        CHECK(g_depth_user == 0 && g_depth_buf == sizes[i].buf, "%ux%u: depth %u,%u, want 0,%u",
+              sizes[i].w, sizes[i].h, g_depth_user, g_depth_buf, sizes[i].buf);
+        CHECK(g_depth_port == 1, "on its own port (%u)", g_depth_port);
+    }
+
+    st.fs[0].width = 3840;
+    st.fs[0].height = 2160;
+    CHECK(i6c_fs_enable_port(&st, 0) == RSS_OK, "the video port starts");
+    CHECK(g_depth_user == 1 && g_depth_buf == 3 && g_depth_port == 0,
+          "video port: depth %u,%u on port %u, want 1,3 on 0", g_depth_user, g_depth_buf,
+          g_depth_port);
+}
+
+/*
  * Port mode holds the sub on scaler port 2, and the two JPEG ports are taken.
  * Framesource 2 must still be created, and must not mark that live port as a
  * shadow. A snapshot-only index is the same: the channel is created beside it.
@@ -610,6 +649,7 @@ int main(void)
     test_starting_a_cascade_sub_leaves_its_snapshot_port_at_rest();
     test_a_port_that_would_not_stop_is_tried_again();
     test_a_borrowed_port_is_not_this_channel();
+    test_a_snapshot_port_queues_by_its_size();
     test_a_third_stream_does_not_take_the_subs_port();
     test_the_sub_source_comes_from_its_variable();
     if (failures) {
