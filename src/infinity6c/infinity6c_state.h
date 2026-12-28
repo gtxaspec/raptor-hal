@@ -517,7 +517,8 @@ typedef struct {
      * rvd applies its whole [image] block before any channel exists, so there is
      * no ISP channel to write to yet -- and i6c_isp_bringup fills the block from
      * these. Once the channel exists they are read-modify-written directly and
-     * these are the shadow, refreshed on the way past.
+     * these are the shadow, refreshed on the way past. With RSS_I6C_ORIENT_AT=sensor
+     * the two flips stay the only record: the sensor cannot be asked.
      *
      * nr3d starts at 1 rather than 0 because the driver's flip and rotate
      * predicates are gated on 3DNR being on (RotFlipRelyOn3Dnr), so a level of
@@ -670,6 +671,13 @@ void i6c_isp_note_frame(infinity6c_state_t *st);
 void i6c_isp_flush_knobs(infinity6c_state_t *st);
 void i6c_isp_flush_flicker(infinity6c_state_t *st);
 void i6c_isp_forget_knobs(void);
+
+/*
+ * Where hflip and vflip are applied (hal_isp.c): true when RSS_I6C_ORIENT_AT is
+ * "sensor" (MI_SNR_SetOrien, the sensor's own mirror and flip), false for the
+ * ISP channel's mirror and flip (unset, or anything else). Read once.
+ */
+bool i6c_orient_at_sensor(void);
 
 /*
  * Bind and unbind an SCL output port to an encoder channel (hal_encoder.c).
