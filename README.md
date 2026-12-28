@@ -2,8 +2,9 @@
 
 Hardware Abstraction Layer for the Raptor Streaming System (RSS). Provides a
 unified C API over the Ingenic IMP SDK, abstracting away the differences between
-three SDK generations, and over the Novatek HDAL, so that RSS daemons (RVD, RAD,
-RIC) can target 10 Ingenic SoCs and the Novatek NA51055 from a single codebase.
+three SDK generations, over the Novatek HDAL, and over the HiSilicon MPP, so that
+RSS daemons (RVD, RAD, RIC) can target 10 Ingenic SoCs, the Novatek NA51055 and
+the HiSilicon Hi3516CV610 from a single codebase.
 
 ## Supported Platforms
 
@@ -20,6 +21,7 @@ RIC) can target 10 Ingenic SoCs and the Novatek NA51055 from a single codebase.
 | T40 | IMPVI | XBurst2, multi-sensor |
 | T41 | IMPVI | XBurst2, multi-sensor |
 | NA51055 | Novatek HDAL | ARM Cortex-A9 (NT98529), one backend in `src/hal_novatek.c` |
+| HI3516CV6XX | HiSilicon MPP | ARM Cortex-A7 (Hi3516CV610), one backend in `src/hisilicon/hal_hisilicon.c`; H.264/H.265 only, no OSD, IVS or IR-cut yet |
 
 SDK generation differences (encoder struct layout, RC mode enums, ISP function
 signatures, ring buffer semantics) are handled internally via compile-time
@@ -39,11 +41,12 @@ make PLATFORM=T31 CROSS_COMPILE=mipsel-linux-
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `PLATFORM` | yes | -- | Target SoC: T10, T20, T21, T23, T30, T31, T32, T33, T40, T41, NA51055 |
+| `PLATFORM` | yes | -- | Target SoC: T10, T20, T21, T23, T30, T31, T32, T33, T40, T41, NA51055, HI3516CV6XX |
 | `CROSS_COMPILE` | yes | -- | Toolchain prefix (e.g. `mipsel-linux-`) |
 | `INGENIC_HEADERS` | no | `../ingenic-headers` | Path to SDK header repo |
 | `INGENIC_LIB` | no | `../ingenic-lib` | Path to SDK library repo |
 | `HDAL_INCLUDE` | NA51055 | `hdal-include` | Path to the Novatek HDAL headers |
+| `HISILICON_SDK` | HI3516CV6XX | `../openhisilicon` | Path to OpenIPC's openhisilicon tree (MPI headers); the vendor libraries are musl soft-float and loaded with dlopen |
 | `DEBUG` | no | 0 | Set to 1 for `-O0 -g` and `HAL_DEBUG` logging |
 | `V` | no | 0 | Set to 1 for verbose build output |
 

@@ -1,15 +1,16 @@
-# Raptor HAL - Hardware Abstraction Layer for Ingenic, Novatek and SigmaStar SoCs
+# Raptor HAL - Hardware Abstraction Layer for Ingenic, Novatek, SigmaStar and HiSilicon SoCs
 #
 # Usage:
 #   make PLATFORM=T31 CROSS_COMPILE=mipsel-linux-
 #   make PLATFORM=T40 CROSS_COMPILE=mipsel-linux- INGENIC_HEADERS=/path/to/headers
 #   make PLATFORM=NA51055 CROSS_COMPILE=arm-linux- HDAL_INCLUDE=/path/to/hdal/include
 #   make PLATFORM=INFINITY6C CROSS_COMPILE=arm-linux-
+#   make PLATFORM=HI3516CV6XX CROSS_COMPILE=arm-linux-musleabi- HISILICON_SDK=/path/to/openhisilicon
 #   make PLATFORM=T31 clean
 #
 # Required variables:
 #   PLATFORM        - Target SoC: T10, T20, T21, T23, T30, T31, T32, T40, T41, NA51055,
-#                     INFINITY6C
+#                     INFINITY6C, HI3516CV6XX
 #   CROSS_COMPILE   - Cross-compiler prefix (e.g. mipsel-linux-)
 #
 # Optional variables:
@@ -17,6 +18,8 @@
 #   HDAL_INCLUDE    - Path to the Novatek HDAL headers (NA51055 only)
 #   SIGMASTAR_HEADERS - Path to sigmastar-mi-headers, the MI 3.0 ABI declarations
 #                     (INFINITY6C only; default: sigmastar-mi-headers)
+#   HISILICON_SDK   - Path to the openhisilicon tree, for the Hi3516CV6xx MPI headers
+#                     (HI3516CV6XX only; default: ../openhisilicon)
 #   INGENIC_LIB     - Path to ingenic-lib repo (default: ../ingenic-lib)
 #   V4L2_OPENIMP    - Set to 1 for the optional V4L2/OpenIMP AVC bridge
 #   JZDL_INCLUDE    - Path to Ingenic jzdl headers: build hal_jzdl_* on libjzdl.m.so
@@ -33,7 +36,7 @@ $(error PLATFORM not set. Use: make PLATFORM=T31)
 endif
 
 # Validate platform
-VALID_PLATFORMS := T10 T20 T21 T23 T30 T31 T32 T33 T40 T41 NA51055 INFINITY6C
+VALID_PLATFORMS := T10 T20 T21 T23 T30 T31 T32 T33 T40 T41 NA51055 INFINITY6C HI3516CV6XX
 ifeq ($(filter $(PLATFORM),$(VALID_PLATFORMS)),)
 $(error Invalid PLATFORM=$(PLATFORM). Valid: $(VALID_PLATFORMS))
 endif
@@ -97,6 +100,18 @@ SIGMASTAR_HEADERS ?= sigmastar-mi-headers
 # The MI ABI comes from SIGMASTAR_HEADERS; the libraries are reached through
 # dlopen at run time, so nothing from the vendor is needed to build.
 CFLAGS  += -I$(SIGMASTAR_HEADERS)/infinity6c -Isrc/infinity6c
+else ifeq ($(PLATFORM),HI3516CV6XX)
+HISILICON := 1
+HISILICON_SDK ?= ../openhisilicon
+# The MPP ABI comes from the SDK headers; the libraries are reached through
+# dlopen at run time, so nothing from the vendor is needed to link.
+HISILICON_INC := $(HISILICON_SDK)/kernel/include/hi3516cv6xx \
+                 $(HISILICON_SDK)/kernel/include/hi3516cv6xx/exp_inc \
+                 $(HISILICON_SDK)/libraries/isp/include/hi3516cv6xx \
+                 $(HISILICON_SDK)/libraries/isp/include/hi3516cv6xx/3a \
+                 $(HISILICON_SDK)/libraries/isp/include/hi3516cv6xx/ext_inc
+# Vendor headers are not -Wextra clean.
+CFLAGS  += $(addprefix -isystem ,$(HISILICON_INC))
 else
 CFLAGS  += -I$(SDK_INCLUDE)
 CFLAGS  += -I$(SDK_INCLUDE)/imp
@@ -230,12 +245,21 @@ CXX_SRCS   :=
 NN_SRCS    :=
 endif
 
+# HiSilicon MPP (Hi3516CV6xx): one self-contained backend in both archives.
+ifeq ($(HISILICON),1)
+CORE_SRCS  := src/hisilicon/hal_hisilicon.c src/hal_log.c
+VIDEO_SRCS :=
+AUDIO_SRCS :=
+CXX_SRCS   :=
+NN_SRCS    :=
+endif
+
 CORE_OBJS  := $(CORE_SRCS:.c=.o)
 VIDEO_OBJS := $(VIDEO_SRCS:.c=.o) $(CXX_SRCS:.cpp=.o)
 AUDIO_OBJS := $(AUDIO_SRCS:.c=.o)
 NN_OBJS    := $(sort $(NN_SRCS:.c=.o))
 
-ifeq ($(NOVATEK),1)
+ifneq ($(NOVATEK)$(HISILICON),)
 COMMON_VIDEO_OBJ :=
 COMMON_AUDIO_OBJ :=
 else ifeq ($(SIGMASTAR),1)
@@ -314,7 +338,7 @@ clean:
 	@echo "  CLEAN"
 	$(Q)rm -f $(ALL_OBJS) $(DEPS) src/hal_v4l2.o src/hal_v4l2.d src/hal_novatek.o src/hal_novatek.d \
 		$(LIB_VIDEO) $(LIB_AUDIO) libraptor_hal_nn.a
-	$(Q)rm -f src/infinity6c/*.o src/infinity6c/*.d src/infinity6c/.mi3-abi-checked
+	$(Q)rm -f src/hisilicon/*.o src/hisilicon/*.d src/infinity6c/*.o src/infinity6c/*.d src/infinity6c/.mi3-abi-checked
 
 info:
 	@echo "Platform:        $(PLATFORM)"
