@@ -13,13 +13,15 @@
  * (HISILICON_SDK, see the Makefile). They are musl, soft-float ELF, so a
  * process using this backend must run on a musl softfp userland.
  *
- * Sequence and values are the ones that streamed H.265 2560x1440 on the
- * Ruision HQ-X06 under OpenIPC's majestic: module set
- * with open_pm_stub, two VB blocks (three fail with ERR_VENC_NO_MEM in a 28 MB
- * MMZ), MIPI lanes 0|2, RAW10 BGGR, 24 MHz MCLK, i2c bus 0.
+ * Sequence and values are the ones that streamed H.265 2560x1440 on a Ruision
+ * HQ-X06 under OpenIPC's majestic. Board data (the speaker amp gpio) comes from
+ * /etc/hisi-board.conf; the other settings are in the README.
  *
- * Not done yet (TODO): OSD, motion/IVS, IR-cut, ISP tuning ops, audio, JPEG,
- * multi-sensor, WDR. Their ops are left NULL and answer RSS_ERR_NOTSUP.
+ * Done: H.264/H.265, JPEG snapshots, flip (VPSS), OSD (RGN on VENC), motion
+ * (software luma diff), audio in/out (inner codec), mic mute.
+ * Not done yet (TODO): IR-cut, ISP tuning ops, privacy mask (RSS_OSD_COVER),
+ * ao_flush_buf, ao_soft_mute, multi-sensor, WDR. Their ops are left NULL or
+ * answer RSS_ERR_NOTSUP.
  *
  * Copyright (C) 2026 Thingino Project
  * SPDX-License-Identifier: MIT
@@ -2762,7 +2764,7 @@ static const rss_hal_ops_t his_ops = {
     .isp_set_hflip = his_isp_set_hflip,
     .isp_set_vflip = his_isp_set_vflip,
     .isp_get_hvflip = his_isp_get_hvflip,
-    /* TODO: OSD, motion (IVS), IR-cut, ISP tuning, audio, JPEG. */
+    /* TODO: IR-cut, ISP tuning. */
 };
 
 /* ── public API ── */

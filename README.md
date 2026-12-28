@@ -21,7 +21,7 @@ the HiSilicon Hi3516CV610 from a single codebase.
 | T40 | IMPVI | XBurst2, multi-sensor |
 | T41 | IMPVI | XBurst2, multi-sensor |
 | NA51055 | Novatek HDAL | ARM Cortex-A9 (NT98529), one backend in `src/hal_novatek.c` |
-| HI3516CV6XX | HiSilicon MPP | ARM Cortex-A7 (Hi3516CV610), one backend in `src/hisilicon/hal_hisilicon.c`; H.264/H.265 only, no OSD, IVS or IR-cut yet |
+| HI3516CV6XX | HiSilicon MPP | ARM Cortex-A7 (Hi3516CV610), one backend in `src/hisilicon/hal_hisilicon.c`; H.264/H.265, JPEG, OSD, motion (software), audio; no IR-cut, ISP tuning or privacy mask yet |
 
 SDK generation differences (encoder struct layout, RC mode enums, ISP function
 signatures, ring buffer semantics) are handled internally via compile-time
@@ -54,6 +54,20 @@ make PLATFORM=T31 CROSS_COMPILE=mipsel-linux-
 make PLATFORM=T31 clean    # clean build artifacts
 make PLATFORM=T31 info     # print resolved build config
 ```
+
+### HiSilicon runtime settings
+
+The HiSilicon backend reads these when it runs, on the camera.
+
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| `spk_gpio=<n>` in `/etc/hisi-board.conf` | none | sysfs gpio of the speaker amp enable; no amp line when absent |
+| `spk_active_low=<0\|1>` in `/etc/hisi-board.conf` | 0 | 1 when the amp is on at level 0 |
+| `RSS_HISI_SPK_GPIO` | board file | overrides `spk_gpio`; -1 leaves the line alone |
+| `RSS_HISI_SPK_ON` | board file | level that turns the amp on, overrides `spk_active_low` |
+| `RSS_HISI_VB_CNT` | 2 | blocks in the main video buffer pool; raise it on a board with more MMZ |
+| `RSS_HISI_REF_SHARE` | 1 | 0 turns off the shared encoder reconstruction buffers |
+| `RSS_HISI_SENSOR_DIR` | `/usr/lib/sensors` | directory with `libsns_<sensor>.so` |
 
 ## API Overview
 
