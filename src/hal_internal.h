@@ -197,6 +197,7 @@ extern "C" {
 /* IMP_OSD_SetPoolSize is present in libimp.so on all SoCs
  * but missing from some SDK header versions */
 int IMP_OSD_SetPoolSize(int size);
+int IMP_Encoder_SetPoolSize(int size);
 
 /* IMP_ISP_Tuning_GetAwbHist is present in libimp.so on T20-T31
  * but the header prototype is absent on some versions */
@@ -263,6 +264,7 @@ struct rss_hal_ctx {
 
     /* OSD pool size — set via osd_set_pool_size before init */
     uint32_t osd_pool_size;
+    uint32_t enc_pool_size; /* bitstream pool, 0 = SDK default */
 
     /* Multi-sensor state */
     int sensor_count;

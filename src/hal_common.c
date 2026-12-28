@@ -15,14 +15,61 @@
 #include <unistd.h>
 #include <syslog.h>
 #include <errno.h>
+#include <pthread.h>
 
 #include "hal_internal.h"
+
+/*
+ * Replaces libalog's imp_log_fun: the executable's definition wins over the
+ * DSO's. libimp stops its worker threads with pthread_cancel (FrameSource
+ * DisableChn, Encoder DestroyChn); one cancelled inside libalog's print died
+ * holding its lock and the next libimp log call hung rvd for good
+ * (set-resolution on T40/T41). Cancellation is off while we log. Weak: both
+ * hal_common objects define it.
+ */
+__attribute__((weak, visibility("default"))) void imp_log_fun(int level, int option, int type,
+                                                              const char *tag, const char *file,
+                                                              int line, const char *func,
+                                                              const char *fmt, ...)
+{
+    char msg[256];
+    va_list ap;
+    int old;
+
+    (void)option;
+    (void)type;
+    (void)func;
+    /* libimp logs several verbose lines per frame: drop them before formatting */
+#ifndef HAL_DEBUG
+    if (level < 5)
+        return;
+#endif
+    if (!fmt)
+        return;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old);
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    msg[strcspn(msg, "\n")] = '\0';
+    /* libimp reports these as errors on every encoder (re)start; they are not */
+    if (strstr(msg, "not bind pool") || strstr(msg, "pStream=(nil)"))
+        level = 3;
+    /* android levels: 5 warn, 6 error; below that only with HAL_DEBUG */
+    rss_hal_log_fn(level >= 6   ? HAL_LOG_LVL_ERR
+                   : level == 5 ? HAL_LOG_LVL_WARN
+                                : HAL_LOG_LVL_DBG,
+                   file ? file : (tag ? tag : "libimp"), line, "%s", msg);
+    pthread_setcancelstate(old, NULL);
+}
 
 /* ── External function declarations (implemented in other files) ── */
 
 #ifdef HAL_MODULE_VIDEO
 
 /* Encoder (hal_encoder_old.c / hal_encoder_new.c) */
+#if defined(PLATFORM_T23)
+extern int hal_enc_set_pool_size(void *ctx, uint32_t bytes);
+#endif
 extern int hal_enc_create_group(void *ctx, int grp);
 extern int hal_enc_destroy_group(void *ctx, int grp);
 extern int hal_enc_create_channel(void *ctx, int chn, const rss_video_config_t *cfg);
@@ -876,6 +923,9 @@ static const rss_hal_ops_t g_ops = {
     .fs_disable_chn_undistort = hal_fs_disable_chn_undistort,
 
     /* Encoder */
+#if defined(PLATFORM_T23)
+    .enc_set_pool_size = hal_enc_set_pool_size,
+#endif
     .enc_create_group = hal_enc_create_group,
     .enc_destroy_group = hal_enc_destroy_group,
     .enc_create_channel = hal_enc_create_channel,
@@ -1530,6 +1580,10 @@ static int hal_init(void *ctx, const rss_multi_sensor_config_t *multi_cfg)
     if (c->osd_pool_size == 0)
         c->osd_pool_size = 512 * 1024;
     IMP_OSD_SetPoolSize((int)c->osd_pool_size);
+#if defined(PLATFORM_T23)
+    if (c->enc_pool_size)
+        IMP_Encoder_SetPoolSize((int)c->enc_pool_size);
+#endif
 #if defined(PLATFORM_T23) || defined(PLATFORM_T32) || defined(PLATFORM_T33) ||                     \
     defined(PLATFORM_T40) || defined(PLATFORM_T41)
     IMP_ISP_Tuning_SetOsdPoolSize((int)c->osd_pool_size);

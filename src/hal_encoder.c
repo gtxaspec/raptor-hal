@@ -257,6 +257,16 @@ static int hal_ensure_scratch(rss_hal_ctx_t *c, int chn, size_t needed)
  * 1. Group Management
  * ══════════════════════════════════════════════════════════════════════ */
 
+#if defined(PLATFORM_T23)
+/* Read by hal_init: the SDK takes the size only before IMP_System_Init. */
+int hal_enc_set_pool_size(void *ctx, uint32_t bytes)
+{
+    if (ctx)
+        ((struct rss_hal_ctx *)ctx)->enc_pool_size = bytes;
+    return 0;
+}
+#endif
+
 int hal_enc_create_group(void *ctx, int grp)
 {
     (void)ctx;

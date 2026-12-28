@@ -899,6 +899,8 @@ typedef struct rss_hal_ops {
 
     /* --- Encoder --- */
 
+    /* Bitstream pool in rmem, before init; 0 = the SDK's size. NULL where it is fixed. */
+    int (*enc_set_pool_size)(void *ctx, uint32_t bytes);
     int (*enc_create_group)(void *ctx, int grp);
     int (*enc_destroy_group)(void *ctx, int grp);
     int (*enc_create_channel)(void *ctx, int chn, const rss_video_config_t *cfg);
