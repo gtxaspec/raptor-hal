@@ -247,7 +247,7 @@ endif
 
 # HiSilicon MPP (Hi3516CV6xx): one self-contained backend in both archives.
 ifeq ($(HISILICON),1)
-CORE_SRCS  := src/hisilicon/hal_hisilicon.c src/hal_log.c
+CORE_SRCS  := src/hisilicon/hal_hisilicon.c src/hal_gpio.c src/hal_log.c
 VIDEO_SRCS :=
 AUDIO_SRCS :=
 CXX_SRCS   :=
