@@ -19,6 +19,9 @@ static const hal_nn_backend_t *const backends[] = {
 #ifdef HAL_NN_OJZDL
     &hal_nn_ojzdl,
 #endif
+#ifdef HAL_NN_ONNA
+    &hal_nn_onna,
+#endif
     NULL,
 };
 
@@ -98,6 +101,19 @@ int hal_nn_inputs(const rss_nn_t *nn, rss_nn_tensor_t *t, int max)
 int hal_nn_outputs(const rss_nn_t *nn, rss_nn_tensor_t *t, int max)
 {
     return nn ? describe(nn->out, nn->nout, t, max) : RSS_ERR_INVAL;
+}
+
+int hal_nn_anchors(const rss_nn_t *nn, int stride, float wh[6])
+{
+    if (!nn || !wh)
+        return RSS_ERR_INVAL;
+    return nn->be->anchors ? nn->be->anchors(nn->ctx, stride, wh) : RSS_ERR;
+}
+
+void hal_nn_isp_check(rss_nn_t *nn)
+{
+    if (nn && nn->be->isp_check)
+        nn->be->isp_check(nn->ctx);
 }
 
 int hal_nn_run(rss_nn_t *nn, const void *const *in, const void **out)
