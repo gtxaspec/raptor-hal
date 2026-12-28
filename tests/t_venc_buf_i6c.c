@@ -52,10 +52,20 @@ int main(void)
 
     /* The old size: a divisor of 1, fixed QP, or a size the config names. */
     CHECK_EQ(i6c_venc_buf_size(2592, 1944, 0, 0, 1), 5038848, "div 1");
-    CHECK_EQ(i6c_venc_buf_size(2592, 1944, 0, 1, 4), 5038848, "fixed QP or JPEG");
+    CHECK_EQ(i6c_venc_buf_size(2592, 1944, 0, 1, 4), 5038848, "fixed QP");
     CHECK_EQ(i6c_venc_buf_size(2592, 1944, 777777, 0, 4), 777777, "buf_size named");
     CHECK_EQ(i6c_venc_buf_size(2592, 1944, 777777, 1, 1), 777777, "buf_size beats fixed QP");
     CHECK_EQ(i6c_venc_buf_size(2592, 1944, 0, 0, 4), 1259712, "div 4");
+
+    /* JPEG: a byte per pixel up to 4 MiB, whatever the divisor. */
+    CHECK_EQ(i6c_venc_buf_size_jpeg(3840, 2160, 0), 4194304, "4K JPEG: the limit");
+    CHECK_EQ(i6c_venc_buf_size_jpeg(2592, 1944, 0), 4194304, "5 MP JPEG: the limit");
+    CHECK_EQ(i6c_venc_buf_size_jpeg(2560, 1640, 0), 4194304, "just over: the limit");
+    CHECK_EQ(i6c_venc_buf_size_jpeg(2048, 2048, 0), 4194304, "4 MiB exactly");
+    CHECK_EQ(i6c_venc_buf_size_jpeg(2560, 1638, 0), 4193280, "just under: w x h");
+    CHECK_EQ(i6c_venc_buf_size_jpeg(2560, 1440, 0), 3686400, "1440p JPEG: w x h");
+    CHECK_EQ(i6c_venc_buf_size_jpeg(960, 540, 0), 518400, "960x540 JPEG: w x h");
+    CHECK_EQ(i6c_venc_buf_size_jpeg(3840, 2160, 777777), 777777, "JPEG buf_size named");
 
     if (failures) {
         printf("%d failure(s)\n", failures);

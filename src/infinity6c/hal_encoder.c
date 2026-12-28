@@ -70,8 +70,8 @@ static int i6c_enc_codec(rss_codec_t codec, mi3_venc_type_t *out)
 }
 
 /* RSS_I6C_VENC_BUF_DIV: 1, 2 or 4; any other value means 2 (i6c_venc_buf.h).
- * The warning is only when the divisor is applied. JPEG and fixed-QP keep a
- * byte per pixel and do not use it. */
+ * The warning is only when the divisor is applied. JPEG and fixed-QP do not
+ * use it. */
 static unsigned int i6c_enc_buf_div(int applied)
 {
     const char *env = getenv("RSS_I6C_VENC_BUF_DIV");
@@ -89,16 +89,13 @@ static unsigned int i6c_enc_buf_div(int applied)
  * channel that will not be resized wants them equal. buf_size is sized by
  * i6c_venc_buf_size (i6c_venc_buf.h): for H.26x half a byte per pixel by
  * default, not the one byte it was, which held 4.81 MiB for a 2592x1944 main;
- * JPEG keeps the one byte.
+ * JPEG keeps the one byte, up to 4 MiB.
  */
 static void i6c_enc_fill_attrib(mi3_venc_attr_t *attrib, const rss_video_config_t *cfg,
                                 mi3_venc_type_t codec)
 {
-    int keep = codec == MI3_VENC_MODTYPE_JPEGE || cfg->rc_mode == RSS_RC_FIXQP;
-    /* A named buf_size is stored as given, so the divisor warning would name a
-     * default that channel does not use. */
-    unsigned int size = i6c_venc_buf_size(cfg->width, cfg->height, cfg->buf_size, keep,
-                                          i6c_enc_buf_div(!keep && !cfg->buf_size));
+    int keep = cfg->rc_mode == RSS_RC_FIXQP;
+    unsigned int size;
 
     memset(attrib, 0, sizeof(*attrib));
     attrib->type = codec;
@@ -106,7 +103,7 @@ static void i6c_enc_fill_attrib(mi3_venc_attr_t *attrib, const rss_video_config_
     if (codec == MI3_VENC_MODTYPE_JPEGE) {
         attrib->attr_jpeg.max_pic_width = cfg->width;
         attrib->attr_jpeg.max_pic_height = cfg->height;
-        attrib->attr_jpeg.buf_size = size;
+        attrib->attr_jpeg.buf_size = i6c_venc_buf_size_jpeg(cfg->width, cfg->height, cfg->buf_size);
         attrib->attr_jpeg.by_frame = 1;
         attrib->attr_jpeg.pic_width = cfg->width;
         attrib->attr_jpeg.pic_height = cfg->height;
@@ -114,6 +111,11 @@ static void i6c_enc_fill_attrib(mi3_venc_attr_t *attrib, const rss_video_config_
         attrib->attr_jpeg.restart_maker_per_row_cnt = 0;
         return;
     }
+
+    /* A named buf_size is stored as given, so the divisor warning would name a
+     * default that channel does not use. */
+    size = i6c_venc_buf_size(cfg->width, cfg->height, cfg->buf_size, keep,
+                             i6c_enc_buf_div(!keep && !cfg->buf_size));
 
     attrib->attr_h264e.max_pic_width = cfg->width;
     attrib->attr_h264e.max_pic_height = cfg->height;

@@ -901,6 +901,17 @@ static void test_the_buffer_divisor_comes_from_its_variable(void)
         unsetenv("RSS_I6C_VENC_BUF_DIV");
         CHECK(g_log_len == 0, "JPEG warned about a divisor it does not use:\n%s", g_log);
         CHECK(attrib.attr_jpeg.buf_size == 640u * 360u, "JPEG keeps a byte per pixel");
+
+        cfg.width = 3840;
+        cfg.height = 2160;
+        i6c_enc_fill_attrib(&attrib, &cfg, MI3_VENC_MODTYPE_JPEGE);
+        CHECK(attrib.attr_jpeg.buf_size == 4u * 1024 * 1024, "up to 4 MiB, got %u",
+              attrib.attr_jpeg.buf_size);
+
+        cfg.buf_size = 5u * 1024 * 1024;
+        i6c_enc_fill_attrib(&attrib, &cfg, MI3_VENC_MODTYPE_JPEGE);
+        CHECK(attrib.attr_jpeg.buf_size == 5u * 1024 * 1024, "a named size wins, got %u",
+              attrib.attr_jpeg.buf_size);
     }
     {
         rss_video_config_t cfg;

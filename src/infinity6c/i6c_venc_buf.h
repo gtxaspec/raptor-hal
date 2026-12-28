@@ -28,11 +28,15 @@
  *
  * Fixed-QP H.26x keeps the old size: with no rate control there is no bound on a
  * frame. That is for a channel created so; a change to fixed QP at run time keeps
- * the ring the channel has. JPEG keeps the old size too: a JPEG's size follows its
- * pixels and its quality, not a bitrate -- 506 kB for 1280x960 at quality 75 on a
- * JL12D2, and a 2592x1944 snapshot did not fit a quarter (every frame dropped,
- * IsrBufFullCnt). RSS_I6C_VENC_BUF_DIV picks the divisor (1 restores the old size,
- * 2, 4); a config that names buf_size wins over all of it.
+ * the ring the channel has. JPEG keeps the old size too, up to 4 MiB: a JPEG's size
+ * follows its pixels and its quality, not a bitrate -- 506 kB for 1280x960 at
+ * quality 75 on a JL12D2, and a 2592x1944 snapshot did not fit a quarter (every
+ * frame dropped, IsrBufFullCnt). The driver allocates the figure twice, 15.8 MiB
+ * for a 3840x2160 JPEG without the limit, and rvd's snapshot ring at that size
+ * holds 4 MiB, so a larger snapshot was encoded and then refused. A video stream
+ * in MJPEG has a ring of up to 8 MiB and gets the same limit.
+ * RSS_I6C_VENC_BUF_DIV picks the divisor for H.26x (1 restores the old size, 2, 4);
+ * a config that names buf_size wins over all of it.
  *
  * Pure, so tests/t_venc_buf_i6c.c can check it without a target.
  *
@@ -44,6 +48,7 @@
 
 #define I6C_VENC_BUF_DIV_DEFAULT 2u
 #define I6C_VENC_BUF_MIN (1024u * 1024u)
+#define I6C_VENC_BUF_JPEG_MAX (4u * 1024u * 1024u)
 
 /* True when the environment string is exactly 1, 2 or 4. */
 static inline int i6c_venc_buf_div_valid(const char *env)
@@ -61,7 +66,7 @@ static inline unsigned int i6c_venc_buf_div(const char *env)
 
 /*
  * The buf_size for a channel: `requested` when the config names one; width x
- * height when `keep` (JPEG, fixed-QP H.26x) or div is 1; else width x height /
+ * height when `keep` (fixed-QP H.26x) or div is 1; else width x height /
  * div, at least I6C_VENC_BUF_MIN and at most width x height.
  */
 static inline unsigned int i6c_venc_buf_size(unsigned int width, unsigned int height,
@@ -81,6 +86,17 @@ static inline unsigned int i6c_venc_buf_size(unsigned int width, unsigned int he
     if (size > px)
         size = px;
     return size;
+}
+
+/* The same for a JPEG channel: width x height, at most I6C_VENC_BUF_JPEG_MAX. */
+static inline unsigned int i6c_venc_buf_size_jpeg(unsigned int width, unsigned int height,
+                                                  unsigned int requested)
+{
+    unsigned int px = width * height;
+
+    if (requested)
+        return requested;
+    return px > I6C_VENC_BUF_JPEG_MAX ? I6C_VENC_BUF_JPEG_MAX : px;
 }
 
 #endif /* I6C_VENC_BUF_H */
