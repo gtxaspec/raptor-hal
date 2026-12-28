@@ -510,6 +510,14 @@ static void i6c_enc_recascade_subs(infinity6c_state_t *st, int main_chn)
 }
 
 /*
+ * The widest picture the VENC cascade makes. MI does not check it: it creates a
+ * wider channel and accepts the bind, and the encoder then stops for every H.26x
+ * stream until a reboot. A width and not an area: off a 3840x2160 main,
+ * 2048x2160 runs and 2304x480 does not.
+ */
+#define I6C_VENC_CASCADE_MAX_WIDTH 2048
+
+/*
  * i6c_bind_scl_to_venc -- feed one encoder channel from an SCL port.
  *
  * The port is an argument rather than the channel index reused. They are equal
@@ -567,6 +575,18 @@ int i6c_bind_scl_to_venc(infinity6c_state_t *st, int port, int chn, unsigned int
 
         if (main_chn < 0) {
             HAL_LOG_ERR("venc chn %d: no main H.26x channel holds the ring to cascade from", chn);
+            return RSS_ERR_INVAL;
+        }
+
+        /*
+         * Refused at the bind, because rvd's set-resolution comes here without a
+         * new framesource channel, and before StartRecvPic, so that there is
+         * nothing to undo.
+         */
+        if (enc->width > I6C_VENC_CASCADE_MAX_WIDTH) {
+            HAL_LOG_ERR("venc chn %d is %ux%u, and the VENC cascade that feeds it makes a "
+                        "picture at most %d wide -- this stream is refused",
+                        chn, enc->width, enc->height, I6C_VENC_CASCADE_MAX_WIDTH);
             return RSS_ERR_INVAL;
         }
 
