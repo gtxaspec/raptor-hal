@@ -108,6 +108,25 @@ static void i6c_enc_fill_attrib(mi3_venc_attr_t *attrib, const rss_video_config_
 }
 
 /*
+ * i6c_enc_max_rate -- the one rate MI's VBR and AVBR take, their ceiling.
+ *
+ * raptor has a target (bitrate) and a ceiling (max_bitrate), and the runtime
+ * bitrate change moves the target only. With max_bitrate as the ceiling
+ * whenever it is set, the target reached nothing in these modes and the change
+ * did nothing. So the ceiling follows the target, a third above it as the
+ * Ingenic backend's SetChnBitRate has it, and max_bitrate bounds it. Without a
+ * max_bitrate the target is the ceiling.
+ */
+static unsigned int i6c_enc_max_rate(unsigned int bitrate, unsigned int max_bitrate)
+{
+    uint64_t rate = (uint64_t)bitrate * 4 / 3;
+
+    if (!max_bitrate)
+        return bitrate;
+    return rate < max_bitrate ? (unsigned int)rate : max_bitrate;
+}
+
+/*
  * i6c_enc_fill_rate -- the rate-control half.
  *
  * Cleared first, and that is load-bearing rather than tidy. The driver compares
@@ -203,7 +222,7 @@ static void i6c_enc_fill_rate(mi3_venc_rc_t *rate, const rss_video_config_t *cfg
         rate->attr_h264_vbr.stat_time = 1;
         rate->attr_h264_vbr.src_frm_rate_num = fps_num;
         rate->attr_h264_vbr.src_frm_rate_den = fps_den;
-        rate->attr_h264_vbr.max_bit_rate = cfg->max_bitrate ? cfg->max_bitrate : bitrate;
+        rate->attr_h264_vbr.max_bit_rate = i6c_enc_max_rate(bitrate, cfg->max_bitrate);
         /*
          * MaxQp and MinQp: /proc/mi_modules/mi_venc/mi_venc0 prints them under
          * exactly those headings, and the value written here is the value that appears.
@@ -234,7 +253,7 @@ static void i6c_enc_fill_rate(mi3_venc_rc_t *rate, const rss_video_config_t *cfg
         rate->attr_h264_avbr.stat_time = 1;
         rate->attr_h264_avbr.src_frm_rate_num = fps_num;
         rate->attr_h264_avbr.src_frm_rate_den = fps_den;
-        rate->attr_h264_avbr.max_bit_rate = cfg->max_bitrate ? cfg->max_bitrate : bitrate;
+        rate->attr_h264_avbr.max_bit_rate = i6c_enc_max_rate(bitrate, cfg->max_bitrate);
         /* Same pair, same way round: AVBR shares the VBR struct. */
         rate->attr_h264_avbr.max_qp = cfg->max_qp >= 0 ? (unsigned int)cfg->max_qp : 48;
         rate->attr_h264_avbr.min_qp = cfg->min_qp >= 0 ? (unsigned int)cfg->min_qp : 20;

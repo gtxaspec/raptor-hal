@@ -670,6 +670,90 @@ static void test_rc_modes_use_the_drivers_numbering(void)
 }
 
 /*
+ * MI's VBR and AVBR take one rate, the ceiling. It follows the target, a third
+ * above it, and max_bitrate bounds it.
+ */
+static void test_the_vbr_ceiling_follows_the_target(void)
+{
+    static const struct {
+        uint32_t bitrate;
+        uint32_t max_bitrate;
+        unsigned int ceiling;
+    } expect[] = {
+        {6000000, 8000000, 8000000},             /* a third apart: max_bitrate */
+        {2000000, 8000000, 2666666},             /* a lower target lowers it */
+        {7000000, 8000000, 8000000},             /* never past max_bitrate */
+        {9000000, 8000000, 8000000},             /* nor for a target above it */
+        {6000000, 0, 6000000},                   /* no max_bitrate: the target */
+        {4000000000u, 4100000000u, 4100000000u}, /* 4/3 of it passes 32 bits */
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(expect) / sizeof(expect[0]); i++) {
+        unsigned int got = i6c_enc_max_rate(expect[i].bitrate, expect[i].max_bitrate);
+
+        CHECK(got == expect[i].ceiling, "%u with max %u -> %u, got %u", expect[i].bitrate,
+              expect[i].max_bitrate, expect[i].ceiling, got);
+    }
+}
+
+static mi3_venc_chn_attr_t g_rate_attr;
+
+static int rate_get_chn_attr(unsigned int device, unsigned int channel, mi3_venc_chn_attr_t *attr)
+{
+    (void)device;
+    (void)channel;
+    *attr = g_rate_attr;
+    return 0;
+}
+
+static int rate_set_chn_attr(unsigned int device, unsigned int channel, mi3_venc_chn_attr_t *attr)
+{
+    (void)device;
+    (void)channel;
+    g_rate_attr = *attr;
+    return 0;
+}
+
+static const rss_rc_mode_t ceiling_modes[] = {RSS_RC_VBR, RSS_RC_SMART, RSS_RC_CAPPED_VBR,
+                                              RSS_RC_CAPPED_QUALITY};
+
+/* raptorctl set-bitrate on a running channel whose config has a max_bitrate. */
+static void test_set_bitrate_moves_the_vbr_ceiling(void)
+{
+    infinity6c_state_t st;
+    rss_hal_ctx_t ctx;
+    rss_video_config_t cfg;
+    size_t m;
+
+    for (m = 0; m < sizeof(ceiling_modes) / sizeof(ceiling_modes[0]); m++) {
+        reset(&st, &ctx);
+        st.venc.get_chn_attr = rate_get_chn_attr;
+        st.venc.set_chn_attr = rate_set_chn_attr;
+        memset(&g_rate_attr, 0, sizeof(g_rate_attr));
+        cfg = video_cfg(1920, 1080);
+        cfg.rc_mode = ceiling_modes[m];
+        cfg.bitrate = 6000000;
+        cfg.max_bitrate = 8000000;
+        assert(hal_enc_create_channel(&ctx, 0, &cfg) == RSS_OK);
+
+        CHECK(hal_enc_set_bitrate(&ctx, 0, 2000000) == RSS_OK, "set 2 Mbit/s");
+        CHECK(g_rate_attr.rc_attr.attr_h264_vbr.max_bit_rate == 2666666,
+              "mode %d: 2 Mbit/s, got %u", (int)ceiling_modes[m],
+              g_rate_attr.rc_attr.attr_h264_vbr.max_bit_rate);
+        CHECK(hal_enc_set_bitrate(&ctx, 0, 6000000) == RSS_OK, "back to 6 Mbit/s");
+        CHECK(g_rate_attr.rc_attr.attr_h264_vbr.max_bit_rate == 8000000,
+              "mode %d: 6 Mbit/s, got %u", (int)ceiling_modes[m],
+              g_rate_attr.rc_attr.attr_h264_vbr.max_bit_rate);
+    }
+
+    /* CBR takes the target as it is. */
+    CHECK(hal_enc_set_rc_mode(&ctx, 0, RSS_RC_CBR, 2000000) == RSS_OK, "to CBR");
+    CHECK(g_rate_attr.rc_attr.attr_h264_cbr.bit_rate == 2000000, "CBR 2 Mbit/s, got %u",
+          g_rate_attr.rc_attr.attr_h264_cbr.bit_rate);
+}
+
+/*
  * MaxQp is the ceiling and MinQp the floor, and the ceiling is the larger
  * number.
  *
@@ -729,6 +813,8 @@ int main(void)
     test_a_jpeg_channel_is_not_a_sub();
     test_a_sub_larger_than_its_main_says_so();
     test_rc_modes_use_the_drivers_numbering();
+    test_the_vbr_ceiling_follows_the_target();
+    test_set_bitrate_moves_the_vbr_ceiling();
     test_qp_bounds_are_not_inverted();
 
     if (failures) {
