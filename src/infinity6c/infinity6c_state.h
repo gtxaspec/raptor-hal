@@ -315,6 +315,10 @@ typedef struct {
      */
     bool owns_port;
 
+    /* The group a snapshot channel was registered into: the video channel it is
+     * the snapshot of. Meaningful only with owns_port. */
+    int snap_grp;
+
     /*
      * The SCL output port that feeds this channel, -1 when unbound. Not derivable
      * from the channel index: rvd pairs a JPEG channel with the framesource of
@@ -391,6 +395,13 @@ typedef struct {
     bool show;
     /* Said once: a cover region whose stream has no cover layer to attach it to. */
     bool cover_declined;
+
+    /*
+     * The snapshot ports a cover is on besides its own, one bit per SCL output
+     * port. A snapshot does not come off the port the cover above sits on; see
+     * i6c_osd_cover_snapshot.
+     */
+    unsigned int snap_ports;
 
     /* Converted bitmap handed to MI_RGN_SetBitMap, kept per region so a
      * per-frame update reuses it; resized only on a geometry change. */
@@ -689,6 +700,13 @@ int i6c_unbind_scl_from_venc(infinity6c_state_t *st, int chn);
  * was never brought up.
  */
 void i6c_osd_flush_pending(infinity6c_state_t *st, int chn);
+
+/*
+ * Put the covers of video channel `grp` on the snapshot port that serves it, and
+ * take every cover off that port again (hal_osd.c).
+ */
+void i6c_osd_cover_snapshot(infinity6c_state_t *st, int port, int grp);
+void i6c_osd_uncover_snapshot(infinity6c_state_t *st, int port);
 
 /*
  * Detach, destroy and free every region, then MI_RGN_DeInit (hal_osd.c). Called

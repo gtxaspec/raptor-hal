@@ -28,6 +28,11 @@
  * to do. A cascaded stream therefore needs no cover of its own and gets none --
  * its osd_src_port names a shadow framesource rather than a live port.
  *
+ * A snapshot is the one picture that cover does not reach: a JPEG channel is fed
+ * from a scaler port of its own (hal_enc_register_channel), beside the ring rather
+ * than below it. So a cover goes on that port too, for as long as the snapshot
+ * channel holds it. See i6c_osd_cover_snapshot.
+ *
  * The earlier reading of this backend, that MI_RGN refuses a ring-fed VENC channel
  * and so only the scaler would do, came from an attach rejected with RGN
  * ILLEGAL_PARAM while the region was ARGB8888 -- a format no path on this part
@@ -323,15 +328,148 @@ static int i6c_osd_ensure_init(infinity6c_state_t *st)
     return RSS_OK;
 }
 
+/*
+ * Whether a cover registered to group r->grp hides what video channel `grp` shows.
+ * Its own channel, and through the ring every channel that cascades off it.
+ */
+static bool i6c_osd_cover_reaches(const infinity6c_state_t *st, const infinity6c_osd_region_t *r,
+                                  int grp)
+{
+    const infinity6c_venc_chn_t *enc;
+
+    if (r->type != RSS_OSD_COVER || r->grp < 0 || grp < 0 || grp >= I6C_MAX_CHN)
+        return false;
+    if (r->grp == grp)
+        return true;
+
+    /* cascade_pending: a sub between two mains, which takes the next one. */
+    enc = &st->enc[grp];
+    return st->enc[r->grp].uses_ring && (enc->cascade || enc->cascade_pending);
+}
+
+/*
+ * A cover's display attr on a snapshot port. The geometry is the cover's place in
+ * its own stream, and the snapshot can be another size: a main cover on the sub's
+ * snapshot port is.
+ */
+static void i6c_osd_snap_chn(const infinity6c_state_t *st, const infinity6c_osd_region_t *r,
+                             int port, mi3_chn_port_t *dst, mi3_rgn_chn_param_t *chn)
+{
+    unsigned int w = st->enc[r->grp].width;
+    unsigned int h = st->enc[r->grp].height;
+
+    memset(dst, 0, sizeof(*dst));
+    dst->mod_id = MI3_MODULE_ID_SCL;
+    dst->dev_id = I6C_SCL_DEV;
+    dst->chn_id = I6C_SCL_CHN;
+    dst->port_id = (unsigned int)port;
+
+    i6c_osd_fill_chn(r, chn, w, h);
+    if (w && h) {
+        chn->point.x = (unsigned int)r->x * st->fs[port].width / w;
+        chn->point.y = (unsigned int)r->y * st->fs[port].height / h;
+    }
+}
+
+static int i6c_osd_attach_snap(infinity6c_state_t *st, int handle, infinity6c_osd_region_t *r,
+                               int port)
+{
+    mi3_chn_port_t dst;
+    mi3_rgn_chn_param_t chn;
+    int ret;
+
+    if (r->snap_ports & (1u << port))
+        return RSS_OK;
+
+    i6c_osd_snap_chn(st, r, port, &dst, &chn);
+    ret = st->rgn.attach(I6C_SOC_ID, (unsigned int)handle, &dst, &chn);
+    if (ret) {
+        HAL_LOG_WARN("MI_RGN_AttachToChn(cover %d, snapshot SCL port %d) failed: %#x -- privacy "
+                     "will not cover those snapshots",
+                     handle, port, (unsigned int)ret);
+        return RSS_ERR_IO;
+    }
+    r->snap_ports |= 1u << port;
+    return RSS_OK;
+}
+
+/*
+ * Cover a snapshot port with what covers the stream it is a snapshot of. Called by
+ * hal_enc_register_channel before the port is enabled, so a snapshot channel made
+ * while privacy is on never sees an uncovered frame. A cover registered later finds
+ * the port itself, in i6c_osd_try_attach.
+ */
+void i6c_osd_cover_snapshot(infinity6c_state_t *st, int port, int grp)
+{
+    int i;
+
+    if (!st || !st->rgn_inited || port < 0 || port >= I6C_MAX_CHN)
+        return;
+
+    for (i = 0; i < I6C_OSD_REGION_MAX; i++) {
+        if (st->osd[i].used && i6c_osd_cover_reaches(st, &st->osd[i], grp))
+            i6c_osd_attach_snap(st, i, &st->osd[i], port);
+    }
+}
+
+/* Put one cover on every snapshot port it should reach and is not on yet. */
+static int i6c_osd_attach_snaps(infinity6c_state_t *st, int handle, infinity6c_osd_region_t *r)
+{
+    int result = RSS_OK;
+    int i;
+
+    for (i = 0; i < I6C_MAX_CHN; i++) {
+        if (st->enc[i].owns_port && i6c_osd_cover_reaches(st, r, st->enc[i].snap_grp) &&
+            i6c_osd_attach_snap(st, handle, r, st->enc[i].src_port) != RSS_OK)
+            result = RSS_ERR_IO;
+    }
+
+    return result;
+}
+
+static void i6c_osd_detach_snap(infinity6c_state_t *st, int handle, infinity6c_osd_region_t *r,
+                                int port)
+{
+    mi3_chn_port_t dst;
+    int ret;
+
+    if (!(r->snap_ports & (1u << port)))
+        return;
+
+    memset(&dst, 0, sizeof(dst));
+    dst.mod_id = MI3_MODULE_ID_SCL;
+    dst.dev_id = I6C_SCL_DEV;
+    dst.chn_id = I6C_SCL_CHN;
+    dst.port_id = (unsigned int)port;
+    ret = st->rgn.detach(I6C_SOC_ID, (unsigned int)handle, &dst);
+    if (ret)
+        HAL_LOG_WARN("MI_RGN_DetachFromChn(cover %d, snapshot SCL port %d) failed: %#x", handle,
+                     port, (unsigned int)ret);
+    r->snap_ports &= ~(1u << port);
+}
+
+/* The snapshot channel is giving its port back; the next one to hold it may be
+ * another stream's. */
+void i6c_osd_uncover_snapshot(infinity6c_state_t *st, int port)
+{
+    int i;
+
+    if (!st || port < 0 || port >= I6C_MAX_CHN)
+        return;
+
+    for (i = 0; i < I6C_OSD_REGION_MAX; i++)
+        i6c_osd_detach_snap(st, i, &st->osd[i], port);
+}
+
 /* Attach one region to its group's overlay port, if that port exists yet. */
-static int i6c_osd_try_attach(infinity6c_state_t *st, int handle, infinity6c_osd_region_t *r)
+static int i6c_osd_attach_own(infinity6c_state_t *st, int handle, infinity6c_osd_region_t *r)
 {
     mi3_chn_port_t port;
     mi3_rgn_chn_param_t chn;
     bool on_venc = false;
     int ret;
 
-    if (r->attached || r->grp < 0)
+    if (r->grp < 0 || r->attached)
         return RSS_OK;
     if (!i6c_osd_target_port(st, r, &port, &on_venc)) {
         /*
@@ -369,10 +507,23 @@ static int i6c_osd_try_attach(infinity6c_state_t *st, int handle, infinity6c_osd
     return RSS_OK;
 }
 
+/* That port, and a cover's snapshot ports. A refused snapshot port is logged, and no
+ * reason to refuse the stream its region. */
+static int i6c_osd_try_attach(infinity6c_state_t *st, int handle, infinity6c_osd_region_t *r)
+{
+    i6c_osd_attach_snaps(st, handle, r);
+
+    return i6c_osd_attach_own(st, handle, r);
+}
+
 static void i6c_osd_detach(infinity6c_state_t *st, int handle, infinity6c_osd_region_t *r)
 {
     mi3_chn_port_t port;
     bool on_venc = false;
+    int i;
+
+    for (i = 0; i < I6C_MAX_CHN; i++)
+        i6c_osd_detach_snap(st, handle, r, i);
 
     if (!r->attached)
         return;
@@ -383,18 +534,53 @@ static void i6c_osd_detach(infinity6c_state_t *st, int handle, infinity6c_osd_re
     r->attached = false;
 }
 
-/* Push the tracked display attr to MI for an attached region. */
+/* Push a cover's tracked display attr to its snapshot ports. */
+static int i6c_osd_push_snaps(infinity6c_state_t *st, int handle, infinity6c_osd_region_t *r)
+{
+    int result = i6c_osd_attach_snaps(st, handle, r);
+    int i;
+
+    for (i = 0; i < I6C_MAX_CHN; i++) {
+        mi3_chn_port_t dst;
+        mi3_rgn_chn_param_t chn;
+        int ret;
+
+        if (!(r->snap_ports & (1u << i)))
+            continue;
+
+        i6c_osd_snap_chn(st, r, i, &dst, &chn);
+        ret = st->rgn.set_display_attr(I6C_SOC_ID, (unsigned int)handle, &dst, &chn);
+        if (ret) {
+            HAL_LOG_WARN("MI_RGN_SetDisplayAttr(cover %d, snapshot SCL port %d) failed: %#x",
+                         handle, i, (unsigned int)ret);
+            result = RSS_ERR_IO;
+        }
+    }
+
+    return result;
+}
+
+/*
+ * Push the tracked display attr to MI for an attached region. A cover some port
+ * refused is tried there again first: privacy going on must not rest on an attach
+ * that failed when the stream was made.
+ */
 static int i6c_osd_push_chn(infinity6c_state_t *st, int handle, infinity6c_osd_region_t *r)
 {
     mi3_chn_port_t port;
     mi3_rgn_chn_param_t chn;
     bool on_venc = false;
+    int snaps = i6c_osd_push_snaps(st, handle, r);
     int ret;
 
+    if (!r->attached && r->type == RSS_OSD_COVER) {
+        ret = i6c_osd_attach_own(st, handle, r);
+        return ret ? ret : snaps;
+    }
     if (!r->attached)
-        return RSS_OK;
+        return snaps;
     if (!i6c_osd_target_port(st, r, &port, &on_venc))
-        return RSS_OK;
+        return snaps;
 
     i6c_osd_fill_chn(r, &chn, on_venc ? 0 : st->fs[port.port_id].width,
                      on_venc ? 0 : st->fs[port.port_id].height);
@@ -405,7 +591,7 @@ static int i6c_osd_push_chn(infinity6c_state_t *st, int handle, infinity6c_osd_r
         return RSS_ERR_IO;
     }
 
-    return RSS_OK;
+    return snaps;
 }
 
 /* Create the MI region behind a tracked slot. */

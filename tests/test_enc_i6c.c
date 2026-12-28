@@ -99,11 +99,15 @@ void i6c_set_output_depth(infinity6c_state_t *st, mi3_module_t mod, unsigned int
     (void)max;
 }
 
+static int g_spare_port = -1;
+static int g_enable_ret;
+static void trace(const char *fmt, ...);
+
 int i6c_fs_spare_port(const infinity6c_state_t *st, unsigned int width)
 {
     (void)st;
     (void)width;
-    return -1;
+    return g_spare_port;
 }
 
 int i6c_fs_snapshot_port(infinity6c_state_t *st, int port, unsigned short width,
@@ -127,14 +131,26 @@ int i6c_fs_port_ifc(infinity6c_state_t *st, int port)
 int i6c_fs_enable_port(infinity6c_state_t *st, int port)
 {
     (void)st;
-    (void)port;
-    return RSS_OK;
+    trace("enable_port(%d)", port);
+    return g_enable_ret;
 }
 
 void i6c_fs_release_port(infinity6c_state_t *st, int port)
 {
     (void)st;
-    (void)port;
+    trace("release_port(%d)", port);
+}
+
+void i6c_osd_cover_snapshot(infinity6c_state_t *st, int port, int grp)
+{
+    (void)st;
+    trace("cover(%d,grp %d)", port, grp);
+}
+
+void i6c_osd_uncover_snapshot(infinity6c_state_t *st, int port)
+{
+    (void)st;
+    trace("uncover(%d)", port);
 }
 
 void i6c_osd_flush_pending(infinity6c_state_t *st, int chn)
@@ -333,6 +349,8 @@ static void reset(infinity6c_state_t *st, rss_hal_ctx_t *ctx)
     g_bind_ret = 0;
     g_refuse_cascade = 0;
     g_binds = 0;
+    g_spare_port = -1;
+    g_enable_ret = RSS_OK;
     trace_reset();
     log_reset();
 }
@@ -717,6 +735,45 @@ static void test_qp_bounds_are_not_inverted(void)
     }
 }
 
+/*
+ * A snapshot port is beside the ring, so the stream's cover is put on it: before the
+ * port gives its first frame, and off again before the port is anyone else's.
+ */
+static void test_a_snapshot_port_is_covered_while_it_is_held(void)
+{
+    infinity6c_state_t st;
+    rss_hal_ctx_t ctx;
+    rss_video_config_t cfg = video_cfg(640, 360);
+
+    bring_up_both(&ctx, &st);
+    cfg.codec = RSS_CODEC_JPEG;
+    cfg.fps_num = 1;
+    assert(hal_enc_create_channel(&ctx, 3, &cfg) == RSS_OK);
+    g_spare_port = 2;
+    trace_reset();
+
+    CHECK(hal_enc_register_channel(&ctx, 1, 3) == RSS_OK, "register must succeed");
+    CHECK(st.enc[3].owns_port && st.enc[3].snap_grp == 1, "owns_port %d, snap_grp %d, want 1 and 1",
+          st.enc[3].owns_port, st.enc[3].snap_grp);
+    CHECK(at("cover(2,grp 1)") >= 0 && at("cover(2,grp 1)") < at("enable_port(2)"),
+          "covered before it is enabled, got:\n%s", g_trace);
+
+    trace_reset();
+    CHECK(hal_enc_unregister_channel(&ctx, 3) == RSS_OK, "unregister must succeed");
+    CHECK(at("unbind(") >= 0 && at("unbind(") < at("uncover(2)"),
+          "covered until no frame reaches the encoder, got:\n%s", g_trace);
+    CHECK(at("uncover(2)") >= 0 && at("uncover(2)") < at("release_port(2)"),
+          "uncovered before it is released, got:\n%s", g_trace);
+
+    /* A port that will not enable goes back without the cover too. */
+    g_enable_ret = RSS_ERR_IO;
+    trace_reset();
+    CHECK(hal_enc_register_channel(&ctx, 1, 3) == RSS_OK, "no snapshots, not no stream");
+    CHECK(!st.enc[3].owns_port, "a port that did not enable is not held");
+    CHECK(at("uncover(2)") >= 0 && at("uncover(2)") < at("release_port(2)"),
+          "uncovered before it is released, got:\n%s", g_trace);
+}
+
 int main(void)
 {
     test_the_sub_cascades_off_the_main();
@@ -730,6 +787,7 @@ int main(void)
     test_a_sub_larger_than_its_main_says_so();
     test_rc_modes_use_the_drivers_numbering();
     test_qp_bounds_are_not_inverted();
+    test_a_snapshot_port_is_covered_while_it_is_held();
 
     if (failures) {
         printf("test_enc_i6c: %d failure(s)\n", failures);
