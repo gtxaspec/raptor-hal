@@ -99,11 +99,17 @@ void i6c_set_output_depth(infinity6c_state_t *st, mi3_module_t mod, unsigned int
     (void)max;
 }
 
+/* No spare port unless a test names one, and what stopping it returns. */
+static int g_spare_port = -1;
+static int g_disable_port_ret;
+
+static void trace(const char *fmt, ...);
+
 int i6c_fs_spare_port(const infinity6c_state_t *st, unsigned int width)
 {
     (void)st;
     (void)width;
-    return -1;
+    return g_spare_port;
 }
 
 int i6c_fs_snapshot_port(infinity6c_state_t *st, int port, unsigned short width,
@@ -127,8 +133,15 @@ int i6c_fs_port_ifc(infinity6c_state_t *st, int port)
 int i6c_fs_enable_port(infinity6c_state_t *st, int port)
 {
     (void)st;
-    (void)port;
+    trace("enable_port(%d)", port);
     return RSS_OK;
+}
+
+int i6c_fs_disable_port(infinity6c_state_t *st, int port)
+{
+    (void)st;
+    trace("disable_port(%d)", port);
+    return g_disable_port_ret;
 }
 
 void i6c_fs_release_port(infinity6c_state_t *st, int port)
@@ -238,10 +251,12 @@ static int fake_start_recv(unsigned int device, unsigned int channel)
     return 0;
 }
 
+static int g_stop_recv_ret;
+
 static int fake_stop_recv(unsigned int device, unsigned int channel)
 {
     trace("stop_recv(%u,%u)", device, channel);
-    return 0;
+    return g_stop_recv_ret;
 }
 
 static int fake_close_fd(unsigned int device, unsigned int channel)
@@ -333,6 +348,9 @@ static void reset(infinity6c_state_t *st, rss_hal_ctx_t *ctx)
     g_bind_ret = 0;
     g_refuse_cascade = 0;
     g_binds = 0;
+    g_spare_port = -1;
+    g_disable_port_ret = RSS_OK;
+    g_stop_recv_ret = 0;
     trace_reset();
     log_reset();
 }
@@ -378,6 +396,26 @@ static void bring_up_both(rss_hal_ctx_t *ctx, infinity6c_state_t *st)
 /* ================================================================
  * TESTS
  * ================================================================ */
+
+/* A third stream with no scaler port left binds VENC to VENC, not to the sub's port. */
+static void test_a_portless_channel_cascades(void)
+{
+    infinity6c_state_t st;
+    rss_hal_ctx_t ctx;
+    rss_video_config_t cfg;
+
+    reset(&st, &ctx);
+    bring_up_stream(&ctx, &st, 0, 1920, 1080);
+    trace_reset();
+    cfg = video_cfg(640, 360);
+    CHECK(hal_enc_create_channel(&ctx, 2, &cfg) == RSS_OK, "create chn 2");
+    CHECK(i6c_bind_scl_to_venc(&st, -1, 2, 0) == RSS_OK, "bind with no port");
+    CHECK(st.enc[2].cascade && st.enc[2].cascade_src == 0, "cascades off the main");
+    CHECK(at("bind(venc0:0.0->venc0:2,ring,25fps)") >= 0, "VENC to VENC, got:\n%s", g_trace);
+    CHECK(strstr(g_trace, "bind(scl") == NULL, "no SCL bind, got:\n%s", g_trace);
+    CHECK(hal_enc_create_group(&ctx, 4) == RSS_ERR_INVAL, "encoder group 4 is refused");
+    CHECK(hal_enc_create_group(&ctx, 3) == RSS_OK, "encoder group 3 is the last");
+}
 
 static void test_the_sub_cascades_off_the_main(void)
 {
@@ -584,6 +622,95 @@ static void test_a_jpeg_channel_is_not_a_sub(void)
     CHECK(!st.enc[2].cascade_pending, "the JPEG channel is not waiting for a main");
 }
 
+/* The main, and a JPEG channel registered into its group on a port of its own. */
+static void bring_up_snapshot(rss_hal_ctx_t *ctx, infinity6c_state_t *st)
+{
+    rss_video_config_t cfg = video_cfg(1920, 1080);
+
+    bring_up_stream(ctx, st, 0, 1920, 1080);
+    cfg.codec = RSS_CODEC_JPEG;
+    assert(hal_enc_create_channel(ctx, 2, &cfg) == RSS_OK);
+    g_spare_port = 1;
+    trace_reset();
+    CHECK(hal_enc_register_channel(ctx, 0, 2) == RSS_OK, "the snapshot channel registers");
+}
+
+/*
+ * Registering leaves the snapshot leg at rest, and gets there port first: a
+ * port still producing into a stopped encoder strands the task that
+ * i6c_teardown_all describes.
+ */
+static void test_a_registered_snapshot_rests_port_first(void)
+{
+    infinity6c_state_t st;
+    rss_hal_ctx_t ctx;
+
+    reset(&st, &ctx);
+    bring_up_snapshot(&ctx, &st);
+    CHECK(at("disable_port(1)") >= 0 && at("stop_recv(8,2)") >= 0, "both ends rest, got:\n%s",
+          g_trace);
+    CHECK(at("disable_port(1)") < at("stop_recv(8,2)"), "the port stops first, got:\n%s", g_trace);
+    CHECK(!st.enc[2].receiving, "the channel is stopped");
+
+    trace_reset();
+    CHECK(hal_enc_start(&ctx, 2) == RSS_OK, "a reader starts it");
+    CHECK(at("start_recv(8,2)") >= 0 && at("start_recv(8,2)") < at("enable_port(1)"),
+          "the encoder first, then the port, got:\n%s", g_trace);
+
+    /* A port that will not stop keeps its consumer. */
+    reset(&st, &ctx);
+    g_disable_port_ret = RSS_ERR_IO;
+    bring_up_snapshot(&ctx, &st);
+    CHECK(at("stop_recv(8,2)") < 0, "the encoder keeps receiving, got:\n%s", g_trace);
+    CHECK(st.enc[2].receiving, "and is recorded as receiving");
+    trace_reset();
+    CHECK(hal_enc_stop(&ctx, 2) == RSS_ERR_IO, "a later stop reports the same refusal");
+    CHECK(at("stop_recv(8,2)") < 0 && st.enc[2].receiving, "and keeps the consumer too, got:\n%s",
+          g_trace);
+    g_disable_port_ret = RSS_OK;
+    CHECK(hal_enc_stop(&ctx, 2) == RSS_OK, "once the port stops, so does the channel");
+    CHECK(at("stop_recv(8,2)") >= 0 && !st.enc[2].receiving, "got:\n%s", g_trace);
+
+    /* Given back after a refusal, with no stop in between as rvd does: both ends stop first. */
+    reset(&st, &ctx);
+    g_disable_port_ret = RSS_ERR_IO;
+    bring_up_snapshot(&ctx, &st);
+    g_disable_port_ret = RSS_OK;
+    trace_reset();
+    CHECK(hal_enc_unregister_channel(&ctx, 2) == RSS_OK, "unregistering it");
+    CHECK(at("disable_port(1)") >= 0 && at("disable_port(1)") < at("stop_recv(8,2)") &&
+              at("stop_recv(8,2)") < at("unbind("),
+          "the port, the encoder, the unbind, got:\n%s", g_trace);
+    CHECK(!st.enc[2].receiving && !st.enc[2].owns_port, "nothing is left running");
+
+    /* Destroyed without unregistering, the order is the same. */
+    reset(&st, &ctx);
+    g_disable_port_ret = RSS_ERR_IO;
+    bring_up_snapshot(&ctx, &st);
+    g_disable_port_ret = RSS_OK;
+    trace_reset();
+    CHECK(hal_enc_destroy_channel(&ctx, 2) == RSS_OK, "destroying it");
+    CHECK(at("disable_port(1)") >= 0 && at("disable_port(1)") < at("stop_recv(8,2)") &&
+              at("stop_recv(8,2)") < at("unbind(") && at("unbind(") < at("destroy_chn(8,2)"),
+          "the port, the encoder, the unbind, the channel, got:\n%s", g_trace);
+
+    /* A full teardown stops it once. */
+    reset(&st, &ctx);
+    bring_up_snapshot(&ctx, &st);
+    CHECK(hal_enc_start(&ctx, 2) == RSS_OK, "a reader starts it");
+    trace_reset();
+    i6c_teardown_all(&st);
+    CHECK(at("stop_recv(8,2)") >= 0 &&
+              !strstr(strstr(g_trace, "stop_recv(8,2)") + 1, "stop_recv(8,2)"),
+          "one stop, got:\n%s", g_trace);
+
+    /* A stop MI refuses is logged. */
+    reset(&st, &ctx);
+    g_stop_recv_ret = -1;
+    bring_up_snapshot(&ctx, &st);
+    CHECK(strstr(g_log, "StopRecvPic(chn 2) failed") != NULL, "it is named, got:\n%s", g_log);
+}
+
 /*
  * The cascade only scales down. A sub larger than its main is a bind MI takes
  * and does not honour -- measured on an SSC377QE, where a main dropped to
@@ -717,8 +844,85 @@ static void test_qp_bounds_are_not_inverted(void)
     }
 }
 
+/*
+ * RSS_I6C_VENC_BUF_DIV, read by name at each channel's attribute: a 2560x1440
+ * H.265 channel holds half a byte per pixel unset, a byte per pixel at 1;
+ * the name before RSS_I6C_ is not read; a value other than 1, 2 and 4 is named in a
+ * warning and gives the half.
+ */
+static unsigned int buf_size_with(const char *name, const char *val)
+{
+    rss_video_config_t cfg;
+    mi3_venc_attr_t attrib;
+
+    unsetenv("RSS_I6C_VENC_BUF_DIV");
+    unsetenv("RSS_VENC_BUF_DIV");
+    if (name)
+        setenv(name, val, 1);
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.width = 2560;
+    cfg.height = 1440;
+    cfg.rc_mode = RSS_RC_VBR;
+    log_reset();
+    i6c_enc_fill_attrib(&attrib, &cfg, MI3_VENC_MODTYPE_H265E);
+    unsetenv("RSS_I6C_VENC_BUF_DIV");
+    unsetenv("RSS_VENC_BUF_DIV");
+    return attrib.attr_h264e.buf_size;
+}
+
+static void test_the_buffer_divisor_comes_from_its_variable(void)
+{
+    unsigned int px = 2560 * 1440;
+
+    CHECK(buf_size_with(NULL, NULL) == px / 2, "unset: want %u", px / 2);
+    CHECK(g_log_len == 0, "unset warned:\n%s", g_log);
+    CHECK(buf_size_with("RSS_I6C_VENC_BUF_DIV", "1") == px, "1: want %u", px);
+    CHECK(g_log_len == 0, "1 warned:\n%s", g_log);
+    CHECK(buf_size_with("RSS_I6C_VENC_BUF_DIV", "2") == px / 2, "2: want %u", px / 2);
+    CHECK(g_log_len == 0, "2 warned:\n%s", g_log);
+    CHECK(buf_size_with("RSS_I6C_VENC_BUF_DIV", "4") == 1024 * 1024, "4: want the 1 MiB floor");
+    CHECK(g_log_len == 0, "4 warned:\n%s", g_log);
+    CHECK(buf_size_with("RSS_VENC_BUF_DIV", "1") == px / 2, "old name read");
+    CHECK(g_log_len == 0, "old name warned:\n%s", g_log);
+    CHECK(buf_size_with("RSS_I6C_VENC_BUF_DIV", "3") == px / 2, "3: want %u", px / 2);
+    CHECK(strstr(g_log, "RSS_I6C_VENC_BUF_DIV=3 is not 1, 2 or 4 -- using 2") != NULL,
+          "3: no warning:\n%s", g_log);
+    {
+        rss_video_config_t cfg;
+        mi3_venc_attr_t attrib;
+
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.width = 640;
+        cfg.height = 360;
+        cfg.codec = RSS_CODEC_JPEG;
+        setenv("RSS_I6C_VENC_BUF_DIV", "3", 1);
+        log_reset();
+        i6c_enc_fill_attrib(&attrib, &cfg, MI3_VENC_MODTYPE_JPEGE);
+        unsetenv("RSS_I6C_VENC_BUF_DIV");
+        CHECK(g_log_len == 0, "JPEG warned about a divisor it does not use:\n%s", g_log);
+        CHECK(attrib.attr_jpeg.buf_size == 640u * 360u, "JPEG keeps a byte per pixel");
+    }
+    {
+        rss_video_config_t cfg;
+        mi3_venc_attr_t attrib;
+
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.width = 640;
+        cfg.height = 360;
+        cfg.buf_size = 777;
+        cfg.rc_mode = RSS_RC_VBR;
+        setenv("RSS_I6C_VENC_BUF_DIV", "3", 1);
+        log_reset();
+        i6c_enc_fill_attrib(&attrib, &cfg, MI3_VENC_MODTYPE_H265E);
+        unsetenv("RSS_I6C_VENC_BUF_DIV");
+        CHECK(g_log_len == 0, "a named buf_size warned:\n%s", g_log);
+        CHECK(attrib.attr_h264e.buf_size == 777, "the named size is what is stored");
+    }
+}
+
 int main(void)
 {
+    test_a_portless_channel_cascades();
     test_the_sub_cascades_off_the_main();
     test_destroying_the_main_unhooks_the_sub_first();
     test_the_new_main_takes_the_waiting_sub();
@@ -727,9 +931,11 @@ int main(void)
     test_a_refused_cascade_does_not_take_the_main_down();
     test_the_full_teardown_still_unhooks_first();
     test_a_jpeg_channel_is_not_a_sub();
+    test_a_registered_snapshot_rests_port_first();
     test_a_sub_larger_than_its_main_says_so();
     test_rc_modes_use_the_drivers_numbering();
     test_qp_bounds_are_not_inverted();
+    test_the_buffer_divisor_comes_from_its_variable();
 
     if (failures) {
         printf("test_enc_i6c: %d failure(s)\n", failures);
