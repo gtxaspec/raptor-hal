@@ -49,6 +49,11 @@ struct ojzdl_resize {
 	int have[2];           /* source row index held in rows[k], or -1 */
 	uint8_t *rgb;          /* one converted NV12 row (ojzdl_resize_nv12) */
 	uint8_t clip[1024];    /* clip[v + CLIP_OFS] = v clamped to 0..255 */
+#if OJZDL_HAVE_MXU2
+	int hn;                /* 8-output blocks of the horizontal pass, (dw * 3) / 8 */
+	int *hb;               /* block b reads source bytes hb[b] .. + 31; -1: done in C */
+	uint8_t *ht;           /* block b: gather selector, a >> 4, a & 15 (48 bytes, 16-aligned) */
+#endif
 #ifdef OJZDL_MXU3
 	int32_t *mx;           /* 64-byte aligned: 3 x 16 words (b0, b1, 2), 3 x 64 interleave
 	                        * selectors, 64 output bytes */
@@ -125,6 +130,9 @@ static void tab_y(int src, int dst, int *ofs, int16_t *b)
 #ifdef OJZDL_MXU3
 static void mxu3_tables(ojzdl_resize *r);
 #endif
+#if OJZDL_HAVE_MXU2
+static int mxu2_tables(ojzdl_resize *r);
+#endif
 
 ojzdl_resize *ojzdl_resize_create(int src_w, int src_h, int dst_w, int dst_h)
 {
@@ -193,6 +201,12 @@ ojzdl_resize *ojzdl_resize_create(int src_w, int src_h, int dst_w, int dst_h)
 #ifdef OJZDL_MXU3
 	mxu3_tables(r);
 #endif
+#if OJZDL_HAVE_MXU2
+	if (mxu2_tables(r)) {
+		ojzdl_resize_free(r);
+		return NULL;
+	}
+#endif
 	for (int v = 0; v < (int)sizeof(r->clip); v++) {
 		int c = v - CLIP_OFS;
 		r->clip[v] = (uint8_t)(c < 0 ? 0 : (c > 255 ? 255 : c));
@@ -211,6 +225,10 @@ void ojzdl_resize_free(ojzdl_resize *r)
 	free(r->rows[0]);
 	free(r->rows[1]);
 	free(r->rgb);
+#if OJZDL_HAVE_MXU2
+	free(r->hb);
+	free(r->ht);
+#endif
 #ifdef OJZDL_MXU3
 	free(r->mx);
 	free(r->plane);
@@ -222,7 +240,29 @@ void ojzdl_resize_free(ojzdl_resize *r)
 	free(r);
 }
 
-#ifndef OJZDL_MXU3
+#if OJZDL_HAVE_MXU2
+/* outputs o0 .. o1 - 1 of a horizontally resized row (output o: pixel o / 3, channel o % 3) */
+static void hrow_c(const ojzdl_resize *r, const uint8_t *src, rs_row_t *dst, int o0, int o1)
+{
+	int o;
+	for (o = o0; o < o1; o++) {
+		int dx = o / 3, k = o % 3;
+		const uint8_t *p = src + r->xofs[dx] * 3 + k;
+		dst[o] = (rs_row_t)((p[0] * r->alpha[2 * dx] + p[3] * r->alpha[2 * dx + 1]) >> 4);
+	}
+}
+
+/* blocks of 8 outputs on the MXU2; the blocks it can't take, and the tail, in C */
+static void hrow(const ojzdl_resize *r, const uint8_t *src, rs_row_t *dst)
+{
+	int b;
+	ojzdl_hresize_mxu2(src, r->hb, r->ht, r->hn, dst);
+	for (b = 0; b < r->hn; b++)
+		if (r->hb[b] < 0)
+			hrow_c(r, src, dst, 8 * b, 8 * b + 8);
+	hrow_c(r, src, dst, 8 * r->hn, r->dw * 3);
+}
+#elif !defined(OJZDL_MXU3)
 static void hrow(const ojzdl_resize *r, const uint8_t *src, rs_row_t *dst)
 {
 	int dx, k;
@@ -232,6 +272,40 @@ static void hrow(const ojzdl_resize *r, const uint8_t *src, rs_row_t *dst)
 		for (k = 0; k < 3; k++)
 			dst[dx * 3 + k] = (rs_row_t)((p[k] * a0 + p[3 + k] * a1) >> 4);
 	}
+}
+#endif
+
+#if OJZDL_HAVE_MXU2
+/* the horizontal pass's blocks for ojzdl_hresize_mxu2: 8 outputs whose source bytes (both
+ * taps) lie within 32 bytes of the first one's, and within the row */
+static int mxu2_tables(ojzdl_resize *r)
+{
+	int b, j;
+	r->hn = r->dw * 3 / 8;
+	r->hb = malloc((size_t)(r->hn + 1) * sizeof(int));
+	if (posix_memalign((void **)&r->ht, 16, (size_t)(r->hn + 1) * 48))
+		r->ht = NULL;
+	if (!r->hb || !r->ht)
+		return -1;
+	for (b = 0; b < r->hn; b++) {
+		int base = r->xofs[(8 * b) / 3] * 3, ok = base + 32 <= r->sw * 3;
+		uint8_t *sel = r->ht + 48 * b, *ah = sel + 16, *al = sel + 32;
+		for (j = 0; j < 8; j++) {
+			int o = 8 * b + j, dx = o / 3, i0 = r->xofs[dx] * 3 + o % 3 - base, i1 = i0 + 3, t;
+			if (i1 > 31)
+				ok = 0;
+			/* SHUFV: byte n < 16 of the first 16 (t) is 2n, byte n of the next 16 (s) 2(n - 16) + 1 */
+			sel[2 * j] = (uint8_t)(i0 < 16 ? 2 * i0 : (2 * (i0 - 16) + 1) & 31);
+			sel[2 * j + 1] = (uint8_t)(i1 < 16 ? 2 * i1 : (2 * (i1 - 16) + 1) & 31);
+			for (t = 0; t < 2; t++) {
+				int a = r->alpha[2 * dx + t];
+				ah[2 * j + t] = (uint8_t)(a >> 4);
+				al[2 * j + t] = (uint8_t)(a & 15);
+			}
+		}
+		r->hb[b] = ok ? base : -1;
+	}
+	return 0;
 }
 #endif
 
@@ -591,7 +665,12 @@ static const uint8_t *nv12_row(void *ctx, int y)
 #else
 	uint8_t *o = r->rgb;
 
-	for (col = 0; col < w; col += 2) {
+	col = 0;
+#if OJZDL_HAVE_MXU2
+	col = (int)ojzdl_nv12_rgb_mxu2(yp, uvp, (size_t)w, o);
+	o += 3 * col;
+#endif
+	for (; col < w; col += 2) {
 		int u = uvp[col] - 128, v = uvp[col + 1] - 128;
 		int dr = (359 * v) >> 8, dg = -((88 * u + 183 * v) >> 8), db = (454 * u) >> 8;
 		int y0 = yp[col];
