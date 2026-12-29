@@ -284,7 +284,8 @@ typedef struct {
      * Whether this channel holds the SCL output ring. The first H.26x channel on
      * the codec engine takes it (SCL port -> VENC main, HW_RING); a later H.26x
      * channel is a sub that cascades off the main in VENC rather than binding SCL
-     * again, and JPEG is frame-based off its own port. See i6c_bind_scl_to_venc.
+     * again (with RSS_I6C_SUB_SOURCE=port it has an SCL port of its own), and JPEG
+     * is frame-based off its own port. See i6c_bind_scl_to_venc.
      */
     bool uses_ring;
 
@@ -485,6 +486,21 @@ typedef struct {
     int scl_video_port;
 
     /*
+     * The SCL output port a framesource channel really drives, -1 when it is the
+     * port of the same number (every channel, unless RSS_I6C_SUB_SOURCE=port gave a
+     * second video stream a frame-mode port of its own; see
+     * hal_fs_create_channel). Read through i6c_fs_port.
+     */
+    int fs_port_of[I6C_MAX_CHN];
+
+    /*
+     * The channel is a VENC cascade and has no scaler port of its own. Kept
+     * off fs[].shadow: that slot may be another channel's live port
+     * (RSS_I6C_SUB_SOURCE=port stores the sub in fs[2]) or a snapshot.
+     */
+    bool fs_cascade[I6C_MAX_CHN];
+
+    /*
      * ISP tuning. iq_file is the per-sensor IQ bin found on disk when the
      * pipeline came up, empty if none. A load issued during bring-up does not
      * survive, and arming CUS3A resets the AE envelope over one that has, so the
@@ -651,6 +667,8 @@ int i6c_fs_snapshot_port(infinity6c_state_t *st, int port, unsigned short width,
                          unsigned short height, mi3_pixel_format_t pixfmt);
 int i6c_fs_port_ifc(infinity6c_state_t *st, int port);
 int i6c_fs_enable_port(infinity6c_state_t *st, int port);
+int i6c_fs_disable_port(infinity6c_state_t *st, int port);
+int i6c_fs_port(const infinity6c_state_t *st, int chn);
 void i6c_fs_release_port(infinity6c_state_t *st, int port);
 
 /*
