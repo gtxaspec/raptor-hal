@@ -275,6 +275,7 @@ static int fake_config_pool(unsigned short soc_id, mi3_pool_config_t *config)
 /* What a bind refuses, and how many were asked for. */
 static int g_bind_ret;
 static int g_refuse_cascade;
+static int g_refuse_ring;
 static int g_binds;
 static unsigned int g_bind_src_fps;
 
@@ -296,6 +297,8 @@ static int fake_bind_ext(unsigned short soc_id, mi3_chn_port_t *src, mi3_chn_por
         return g_bind_ret;
     /* A cascade is the VENC -> VENC leg; the main's own is SCL -> VENC. */
     if (g_refuse_cascade && src->mod_id == MI3_MODULE_ID_VENC)
+        return -1;
+    if (g_refuse_ring && src->mod_id != MI3_MODULE_ID_VENC)
         return -1;
 
     trace("bind(%s%u:%u.%u->%s%u:%u,%s,%ufps)", mod_name(src->mod_id), src->dev_id, src->chn_id,
@@ -368,6 +371,7 @@ static void reset(infinity6c_state_t *st, rss_hal_ctx_t *ctx)
 
     g_bind_ret = 0;
     g_refuse_cascade = 0;
+    g_refuse_ring = 0;
     g_binds = 0;
     g_spare_port = -1;
     g_disable_port_ret = RSS_OK;
@@ -993,18 +997,133 @@ static void test_a_port_fed_stream_keeps_its_own_rate(void)
         CHECK(g_bind_src_fps == 25, "%u/%u: the source is the pipeline's rate, got %u",
               rates[i].num, rates[i].den, g_bind_src_fps);
     }
+}
 
-    /* The main's ring carries every frame, whatever its own rate says. */
-    reset(&st, &ctx);
-    {
-        rss_video_config_t cfg = video_cfg(1920, 1080);
+/* A main on the ring at its own fps, nothing cascaded off it. */
+static void bring_up_paced_main(rss_hal_ctx_t *ctx, infinity6c_state_t *st, unsigned int fps)
+{
+    rss_video_config_t cfg = video_cfg(1920, 1080);
 
-        cfg.fps_num = 10;
-        assert(hal_enc_create_channel(&ctx, 0, &cfg) == RSS_OK);
-        assert(i6c_bind_scl_to_venc(&st, 0, 0, 0) == RSS_OK);
-    }
-    CHECK(at("bind(scl0:0.0->venc0:0,ring,25fps)") >= 0, "the ring is not paced, got:\n%s",
-          g_trace);
+    cfg.fps_num = fps;
+    assert(hal_enc_create_channel(ctx, 0, &cfg) == RSS_OK);
+    trace_reset();
+    assert(i6c_bind_scl_to_venc(st, 0, 0, 0) == RSS_OK);
+}
+
+/*
+ * The main keeps its own rate too when no sub cascades off it: every other video
+ * stream on a scaler port of its own, or no other stream. The encoder paces a
+ * main only for a cascade, so one set to 10 ran at 25.
+ */
+static void test_a_main_without_a_cascade_keeps_its_own_rate(void)
+{
+    infinity6c_state_t st;
+    rss_hal_ctx_t ctx;
+
+    bring_up_port_fed(&ctx, &st, 25, 1); /* the fakes, and a stream on port 3 */
+    CHECK(hal_enc_destroy_channel(&ctx, 0) == RSS_OK, "the main goes");
+    bring_up_paced_main(&ctx, &st, 10);
+    CHECK(at("bind(scl0:0.0->venc0:0,ring,10fps)") >= 0 && g_bind_src_fps == 25,
+          "10 of 25 on the ring, got:\n%s", g_trace);
+
+    trace_reset();
+    CHECK(hal_enc_set_fps(&ctx, 0, 15, 1) == RSS_OK, "set 15");
+    CHECK(at("bind(scl0:0.0->venc0:0,ring,15fps)") >= 0, "bound again at 15, got:\n%s", g_trace);
+    CHECK(strstr(g_trace, "unbind(") == NULL && strstr(g_trace, "recv(") == NULL,
+          "nothing stops for it, got:\n%s", g_trace);
+    CHECK(st.enc[2].bind_dst_fps == 25, "the other stream keeps its 25");
+
+    /* MI refuses: the encoder counts on the rate its frames still arrive at. */
+    g_bind_ret = -1;
+    CHECK(hal_enc_set_fps(&ctx, 0, 5, 1) == RSS_ERR_IO, "a refused bind is an error");
+    CHECK(st.enc[0].cfg.fps_num == 15 && g_rate_fps == 15, "back at 15, got %u and %u",
+          st.enc[0].cfg.fps_num, g_rate_fps);
+    g_bind_ret = 0;
+
+    /* The sensor down to the main's rate and back, the main idle meanwhile. */
+    st.fps = 15;
+    CHECK(hal_enc_set_fps(&ctx, 0, 15, 1) == RSS_OK, "the sensor at 15");
+    CHECK(st.enc[0].bind_src_fps == 15 && st.enc[0].bind_dst_fps == 15, "15 of 15");
+    st.fps = 25;
+    CHECK(hal_enc_start(&ctx, 0) == RSS_OK, "a start");
+    CHECK(st.enc[0].bind_src_fps == 25 && st.enc[0].bind_dst_fps == 15, "15 of 25, got %u of %u",
+          st.enc[0].bind_dst_fps, st.enc[0].bind_src_fps);
+
+    CHECK(hal_enc_set_fps(&ctx, 0, 25, 1) == RSS_OK && st.enc[0].bind_dst_fps == 25,
+          "the sensor's rate is every frame, got %u", st.enc[0].bind_dst_fps);
+
+    /* From every frame to every frame there is nothing to tell MI. */
+    g_binds = 0;
+    st.fps = 20;
+    CHECK(hal_enc_set_fps(&ctx, 0, 20, 1) == RSS_OK, "the sensor at 20");
+    CHECK(g_binds == 0, "not bound again, got %d", g_binds);
+}
+
+/*
+ * A cascaded sub sees only what the main is given, so the ring carries every
+ * frame from the moment one hangs off it until the last one is gone.
+ */
+static void test_a_cascade_needs_every_frame_of_the_main(void)
+{
+    infinity6c_state_t st;
+    rss_hal_ctx_t ctx;
+    rss_video_config_t cfg = video_cfg(640, 360);
+
+    bring_up_port_fed(&ctx, &st, 25, 1);
+    CHECK(hal_enc_destroy_channel(&ctx, 2) == RSS_OK, "no stream on a port");
+    CHECK(hal_enc_destroy_channel(&ctx, 0) == RSS_OK, "the main goes");
+    bring_up_paced_main(&ctx, &st, 10);
+
+    trace_reset();
+    assert(hal_enc_create_channel(&ctx, 1, &cfg) == RSS_OK);
+    assert(hal_enc_create_channel(&ctx, 2, &cfg) == RSS_OK);
+    CHECK(i6c_bind_scl_to_venc(&st, -1, 1, 0) == RSS_OK, "a sub");
+    CHECK(at("bind(scl0:0.0->venc0:0,ring,25fps)") >= 0, "every frame now, got:\n%s", g_trace);
+    g_binds = 0;
+    CHECK(i6c_bind_scl_to_venc(&st, -1, 2, 0) == RSS_OK, "a second sub");
+    CHECK(g_binds == 1, "only its own bind, got %d", g_binds);
+
+    g_binds = 0;
+    CHECK(hal_enc_set_fps(&ctx, 0, 15, 1) == RSS_OK, "the encoder paces the main");
+    st.fps = 20;
+    CHECK(hal_enc_set_fps(&ctx, 0, 15, 1) == RSS_OK, "the sensor at 20");
+    st.fps = 25;
+    CHECK(hal_enc_set_fps(&ctx, 0, 15, 1) == RSS_OK, "and back");
+    CHECK(g_binds == 0, "the ring is left alone, got %d", g_binds);
+
+    CHECK(hal_enc_destroy_channel(&ctx, 1) == RSS_OK, "one sub goes");
+    CHECK(g_binds == 0 && st.enc[0].bind_dst_fps == 25, "the other still needs every frame");
+    trace_reset();
+    CHECK(i6c_unbind_scl_from_venc(&st, 2) == RSS_OK, "the last one is unbound");
+    CHECK(at("unbind(venc0:0.0->venc0:2)") >= 0 &&
+              at("unbind(venc0:0.0->venc0:2)") < at("bind(scl0:0.0->venc0:0,ring,15fps)"),
+          "then the main is back at its own 15, got:\n%s", g_trace);
+
+    /* A main on its way out is not given a rate, and the next one still gets its sub. */
+    CHECK(i6c_bind_scl_to_venc(&st, -1, 2, 0) == RSS_OK, "the sub again");
+    g_binds = 0;
+    CHECK(hal_enc_destroy_channel(&ctx, 0) == RSS_OK, "the main goes");
+    CHECK(g_binds == 0, "no bind on the way out, got %d", g_binds);
+    bring_up_paced_main(&ctx, &st, 10);
+    CHECK(st.enc[2].bound && st.enc[2].cascade && st.enc[0].bind_dst_fps == 25,
+          "the waiting sub is on the new main, which passes every frame, got %u",
+          st.enc[0].bind_dst_fps);
+
+    /* MI refuses the main's new rate: the sub comes and goes all the same, and the
+     * main's next start puts it right. */
+    g_refuse_ring = 1;
+    CHECK(i6c_unbind_scl_from_venc(&st, 2) == RSS_OK, "the sub leaves");
+    CHECK(st.enc[0].bind_dst_fps == 25, "the main still passes every frame");
+    g_refuse_ring = 0;
+    CHECK(hal_enc_start(&ctx, 0) == RSS_OK && st.enc[0].bind_dst_fps == 10, "10 again, got %u",
+          st.enc[0].bind_dst_fps);
+    g_refuse_ring = 1;
+    CHECK(i6c_bind_scl_to_venc(&st, -1, 2, 0) == RSS_OK && st.enc[2].cascade, "the sub is back");
+    CHECK(strstr(g_log, "chn 2 gets no more than the 10 fps of its main chn 0") != NULL,
+          "it is named, got:\n%s", g_log);
+    g_refuse_ring = 0;
+    CHECK(hal_enc_start(&ctx, 0) == RSS_OK && st.enc[0].bind_dst_fps == 25, "every frame, got %u",
+          st.enc[0].bind_dst_fps);
 }
 
 /* rvd's set-fps, and what it sends every stream when the sensor's rate moves. */
@@ -1114,7 +1233,8 @@ static void test_an_idle_stream_starts_at_its_own_rate(void)
     g_bind_ret = 0;
 }
 
-/* The ring, the cascade, a snapshot and a channel not bound yet have no bind to move. */
+/* A ring with a cascade, the cascade, a snapshot and a channel not bound yet have no bind to move.
+ */
 static void test_a_live_rate_leaves_the_other_binds_alone(void)
 {
     infinity6c_state_t st;
@@ -1194,6 +1314,8 @@ int main(void)
     test_qp_bounds_are_not_inverted();
     test_the_buffer_divisor_comes_from_its_variable();
     test_a_port_fed_stream_keeps_its_own_rate();
+    test_a_main_without_a_cascade_keeps_its_own_rate();
+    test_a_cascade_needs_every_frame_of_the_main();
     test_a_live_rate_reaches_a_port_fed_stream();
     test_an_idle_stream_starts_at_its_own_rate();
     test_a_live_rate_leaves_the_other_binds_alone();

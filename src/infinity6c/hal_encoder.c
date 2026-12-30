@@ -19,6 +19,7 @@
 #include "infinity6c_state.h"
 #include "i6c_venc_buf.h"
 
+#include <pthread.h>
 #include <stdlib.h>
 
 #include <sys/select.h>
@@ -443,6 +444,37 @@ static int i6c_enc_pool_slot(unsigned int device)
  * BINDING
  * ================================================================ */
 
+/* i6c_enc_unbind_cascade -- take a cascade sub off its main VENC channel. */
+static int i6c_enc_unbind_cascade(infinity6c_state_t *st, int chn)
+{
+    infinity6c_venc_chn_t *enc = &st->enc[chn];
+    mi3_chn_port_t src;
+    mi3_chn_port_t dst;
+    int ret;
+
+    memset(&src, 0, sizeof(src));
+    memset(&dst, 0, sizeof(dst));
+    src.mod_id = MI3_MODULE_ID_VENC;
+    src.dev_id = enc->device;
+    src.chn_id = (unsigned int)enc->cascade_src;
+    src.port_id = 0;
+    dst.mod_id = MI3_MODULE_ID_VENC;
+    dst.dev_id = enc->device;
+    dst.chn_id = (unsigned int)chn;
+    dst.port_id = 0;
+
+    ret = st->sys.unbind(I6C_SOC_ID, &src, &dst);
+    enc->bound = false;
+    enc->cascade = false;
+    enc->cascade_src = -1;
+    if (ret) {
+        HAL_LOG_ERR("MI_SYS_UnBindChnPort(venc chn %d cascade) failed: %d", chn, ret);
+        return RSS_ERR_IO;
+    }
+
+    return RSS_OK;
+}
+
 /*
  * i6c_enc_detach_cascade_subs -- unhook every sub that hangs off this channel.
  *
@@ -481,7 +513,7 @@ static void i6c_enc_detach_cascade_subs(infinity6c_state_t *st, int main_chn)
             st->venc.stop_recv(sub->device, (unsigned int)i);
             sub->receiving = false;
         }
-        i6c_unbind_scl_from_venc(st, i);
+        (void)i6c_enc_unbind_cascade(st, i);
         sub->cascade_pending = true;
 
         HAL_LOG_INFO("infinity6c: venc chn %d unhooked from main chn %d, which is going away", i,
@@ -506,6 +538,27 @@ static unsigned int i6c_enc_own_fps(const infinity6c_state_t *st, const infinity
 }
 
 /*
+ * i6c_enc_bind_fps -- the rate the bind that feeds a channel carries.
+ *
+ * The channel's own, with one exception: a main whose ring also feeds a cascade
+ * takes every frame. Its subs see only what it is given, and the encoder skips
+ * frames itself there, for the main and for each sub. Without a cascade it does
+ * not, so the bind of the ring is what holds a main to its rate.
+ */
+static unsigned int i6c_enc_bind_fps(const infinity6c_state_t *st, int chn)
+{
+    int i;
+
+    for (i = 0; st->enc[chn].uses_ring && i < I6C_MAX_CHN; i++)
+        if (st->enc[i].bound && st->enc[i].cascade && st->enc[i].cascade_src == chn)
+            return st->fps;
+
+    return i6c_enc_own_fps(st, &st->enc[chn]);
+}
+
+static int i6c_enc_rebind_fps(infinity6c_state_t *st, int chn);
+
+/*
  * i6c_enc_recascade_subs -- give a waiting sub the new main.
  *
  * Called from the ring bind, once the new main is bound and receiving -- the
@@ -514,8 +567,7 @@ static unsigned int i6c_enc_own_fps(const infinity6c_state_t *st, const infinity
  *
  * The bind is replayed with dst_fps zero, the pipeline rate, because that is what
  * hal_bind passes and a cascade sub only ever arrives through hal_bind: JPEG
- * never rings and so never cascades, and a sub's own frame rate is the main's by
- * construction.
+ * never rings and so never cascades, and the encoder paces a cascade sub itself.
  *
  * A failure is logged and does not fail the caller. The caller is a main stream
  * that has just come up correctly, and losing the sub is not a reason to lose it
@@ -564,12 +616,14 @@ static void i6c_enc_recascade_subs(infinity6c_state_t *st, int main_chn)
  * ring mode to begin with.
  *
  * dst_fps is what the destination is asked to consume, and zero means the
- * pipeline's rate, or the stream's own on a frame-mode port. A snapshot channel
- * passes its own much lower rate so MI drops the difference, which is the only
- * pacing a snapshot has -- the caps block sets no jpeg_pulse, so rvd's
- * duty-cycling is off here. A video channel on a frame-mode port, MJPEG or H.26x,
- * is paced the same way, at its configured rate. The binds of the ring and the
- * cascade carry every frame; the encoder paces a cascade itself.
+ * stream's own rate, or the pipeline's for a cascade and the main that feeds it.
+ * A snapshot channel passes its own much lower rate so MI drops the difference,
+ * which is the only pacing a snapshot has -- the caps block sets no jpeg_pulse,
+ * so rvd's duty-cycling is off here. A video channel on a frame-mode port, MJPEG
+ * or H.26x, and a main on the ring with no cascade are paced the same way, at
+ * their configured rate. On a frame-mode port the scaler skips the frame; on the
+ * ring it writes every one and the encoder's input skips it (MI SYS API, section
+ * 1.5.1). A cascade is paced by the encoder itself; see i6c_enc_bind_fps.
  */
 int i6c_bind_scl_to_venc(infinity6c_state_t *st, int port, int chn, unsigned int dst_fps)
 {
@@ -665,6 +719,11 @@ int i6c_bind_scl_to_venc(infinity6c_state_t *st, int port, int chn, unsigned int
         enc->cascade = true;
         enc->cascade_src = main_chn;
 
+        /* A main paced below the sensor by its bind has to pass every frame now. */
+        if (i6c_enc_rebind_fps(st, main_chn) != RSS_OK)
+            HAL_LOG_WARN("venc chn %d gets no more than the %u fps of its main chn %d", chn,
+                         st->enc[main_chn].bind_dst_fps, main_chn);
+
         /* A shallow queue on the encoder's output for the packetiser to drain. */
         i6c_set_output_depth(st, MI3_MODULE_ID_VENC, enc->device, (unsigned int)chn, 0, 1, 3);
 
@@ -736,7 +795,7 @@ int i6c_bind_scl_to_venc(infinity6c_state_t *st, int port, int chn, unsigned int
 
     link = enc->uses_ring ? MI3_SYS_BIND_TYPE_HW_RING : MI3_SYS_BIND_TYPE_FRAME_BASE;
     if (!dst_fps)
-        dst_fps = enc->uses_ring ? st->fps : i6c_enc_own_fps(st, enc);
+        dst_fps = i6c_enc_bind_fps(st, chn);
 
     ret = st->sys.bind_ext(I6C_SOC_ID, &src, &dst, st->fps, dst_fps, link, 0);
     if (ret) {
@@ -768,25 +827,39 @@ int i6c_bind_scl_to_venc(infinity6c_state_t *st, int port, int chn, unsigned int
 }
 
 /*
- * i6c_enc_rebind_fps -- move a bound frame-mode video channel to its new rate.
+ * i6c_enc_rebind_fps -- move a video channel bound to a scaler port to its new rate.
  *
  * MI_SYS_BindChnPort2 on a pair that is already bound, with the same link type,
  * only resets the two rates (MI SYS API, section 2.4.2), so nothing is stopped or unbound.
- * A ring and a cascade have no rate of their own, and a snapshot keeps the one it
- * was registered with. A video stream coded as MJPEG is on the same device as a
+ * A cascade has no rate of its own, and a snapshot keeps the one it was
+ * registered with. A video stream coded as MJPEG is on the same device as a
  * snapshot, but does not own its port.
+ *
+ * A ring that passed every frame and still has to is left alone, whatever the
+ * sensor's rate is now: MI paces nothing where the two rates are equal. So a main
+ * that feeds a cascade is never bound again unless its bind paced it before.
+ *
+ * A cascade that comes or goes moves its main's bind, and rvd can be starting that
+ * main from another thread: the lock lets the later of the two see what the other
+ * left.
  */
-static int i6c_enc_rebind_fps(infinity6c_state_t *st, int chn)
+static pthread_mutex_t i6c_rebind_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int i6c_enc_rebind_fps_locked(infinity6c_state_t *st, int chn)
 {
     infinity6c_venc_chn_t *enc = &st->enc[chn];
-    unsigned int fps = i6c_enc_own_fps(st, enc);
+    unsigned int fps = i6c_enc_bind_fps(st, chn);
+    mi3_bind_type_t link =
+        enc->uses_ring ? MI3_SYS_BIND_TYPE_HW_RING : MI3_SYS_BIND_TYPE_FRAME_BASE;
     mi3_chn_port_t src;
     mi3_chn_port_t dst;
     int ret;
 
-    if (!enc->bound || enc->cascade || enc->uses_ring || enc->owns_port)
+    if (!enc->bound || enc->cascade || enc->owns_port)
         return RSS_OK;
     if (enc->bind_src_fps == st->fps && enc->bind_dst_fps == fps)
+        return RSS_OK;
+    if (enc->uses_ring && enc->bind_dst_fps == enc->bind_src_fps && fps == st->fps)
         return RSS_OK;
 
     memset(&src, 0, sizeof(src));
@@ -800,7 +873,7 @@ static int i6c_enc_rebind_fps(infinity6c_state_t *st, int chn)
     dst.chn_id = (unsigned int)chn;
     dst.port_id = 0;
 
-    ret = st->sys.bind_ext(I6C_SOC_ID, &src, &dst, st->fps, fps, MI3_SYS_BIND_TYPE_FRAME_BASE, 0);
+    ret = st->sys.bind_ext(I6C_SOC_ID, &src, &dst, st->fps, fps, link, 0);
     if (ret) {
         HAL_LOG_ERR("MI_SYS_BindChnPort2(venc chn %d, %u of %u fps) failed: %d", chn, fps, st->fps,
                     ret);
@@ -810,6 +883,17 @@ static int i6c_enc_rebind_fps(infinity6c_state_t *st, int chn)
     enc->bind_dst_fps = fps;
 
     return RSS_OK;
+}
+
+static int i6c_enc_rebind_fps(infinity6c_state_t *st, int chn)
+{
+    int ret;
+
+    pthread_mutex_lock(&i6c_rebind_lock);
+    ret = i6c_enc_rebind_fps_locked(st, chn);
+    pthread_mutex_unlock(&i6c_rebind_lock);
+
+    return ret;
 }
 
 int i6c_unbind_scl_from_venc(infinity6c_state_t *st, int chn)
@@ -827,24 +911,12 @@ int i6c_unbind_scl_from_venc(infinity6c_state_t *st, int chn)
 
     /* A cascade sub is unbound from its main VENC channel, not from an SCL port. */
     if (enc->cascade) {
-        src.mod_id = MI3_MODULE_ID_VENC;
-        src.dev_id = enc->device;
-        src.chn_id = (unsigned int)enc->cascade_src;
-        src.port_id = 0;
-        dst.mod_id = MI3_MODULE_ID_VENC;
-        dst.dev_id = enc->device;
-        dst.chn_id = (unsigned int)chn;
-        dst.port_id = 0;
+        int main_chn = enc->cascade_src;
 
-        ret = st->sys.unbind(I6C_SOC_ID, &src, &dst);
-        enc->bound = false;
-        enc->cascade = false;
-        enc->cascade_src = -1;
-        if (ret) {
-            HAL_LOG_ERR("MI_SYS_UnBindChnPort(venc chn %d cascade) failed: %d", chn, ret);
-            return RSS_ERR_IO;
-        }
-        return RSS_OK;
+        ret = i6c_enc_unbind_cascade(st, chn);
+        /* With its last sub gone the encoder stops pacing the main: its bind does. */
+        (void)i6c_enc_rebind_fps(st, main_chn);
+        return ret;
     }
 
     if (enc->src_port < 0 || enc->src_port >= I6C_MAX_CHN) {
