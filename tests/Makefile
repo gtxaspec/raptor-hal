@@ -53,6 +53,15 @@ test_isp_imp_%: test_isp_imp.c imp_stubs.c ../src/hal_isp.c ../src/hal_caps.c ..
 		-o $@ test_isp_imp.c imp_stubs.c ../src/hal_caps.c ../src/hal_mode.c ../src/hal_gain.c \
 		../src/hal_direct.c $(LDFLAGS)
 
+# The Ingenic OSD regions' alpha, the same way: the real src/hal_osd.c.
+OSD_BINS = $(foreach f,$(ISP_FAMILIES),test_osd_imp_$(firstword $(subst :, ,$(f))))
+
+test_osd_imp_%: test_osd_imp.c imp_stubs.c ../src/hal_osd.c ../src/hal_internal.h ../include/raptor_hal.h
+	$(CC) -Wall -Wextra -std=c11 -D_GNU_SOURCE -g -fsanitize=$(SAN) -DPLATFORM_$*=1 \
+		-DTEST_PLATFORM='"$*"' -DHAL_MODULE_VIDEO=1 -I../include -I../src \
+		-I$(call isp_headers,$*) -I$(call isp_headers,$*)/imp \
+		-o $@ test_osd_imp.c imp_stubs.c $(LDFLAGS)
+
 # The SigmaStar Infinity6C backend, on the host: the real src/infinity6c/*.c with
 # MI stubbed through the backend's function pointers.
 SIGMASTAR_HEADERS ?= ../sigmastar-mi-headers
@@ -65,11 +74,12 @@ $(I6C_TESTS): %: %.c $(wildcard ../src/infinity6c/*.c ../src/infinity6c/*.h ../i
 	$(CC) $(I6C_TEST_CFLAGS) -o $@ $< \
 		$(if $(filter test_%,$@),../src/infinity6c/i6c_mi.c -ldl) $(LDFLAGS)
 
-test: tests $(RC_BINS) test_nna_pin $(ISP_BINS) $(I6C_TESTS)
+test: tests $(RC_BINS) test_nna_pin $(ISP_BINS) $(OSD_BINS) $(I6C_TESTS)
 	./tests
 	for t in $(RC_BINS); do ./$$t || exit 1; done
 	./test_nna_pin
 	for t in $(ISP_BINS); do ./$$t || exit 1; done
+	for t in $(OSD_BINS); do ./$$t || exit 1; done
 	for t in $(I6C_TESTS); do ./$$t || exit 1; done
 
 # The Infinity6C tests alone: they need sigmastar-mi-headers, not ingenic-headers.
@@ -77,6 +87,6 @@ test-i6c: $(I6C_TESTS)
 	for t in $(I6C_TESTS); do ./$$t || exit 1; done
 
 clean:
-	rm -f tests tests_rc_* test_nna_pin test_isp_imp_* $(I6C_TESTS)
+	rm -f tests tests_rc_* test_nna_pin test_isp_imp_* test_osd_imp_* $(I6C_TESTS)
 
 .PHONY: test test-i6c clean

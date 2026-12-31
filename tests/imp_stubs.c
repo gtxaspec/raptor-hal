@@ -4,7 +4,8 @@
  * test_isp_imp.c builds the real src/hal_isp.c on the host for every Ingenic
  * platform (ISP_FAMILIES in the Makefile), which between them reference 148
  * IMP_* symbols that live in libimp on the camera and nowhere here. This file
- * defines the union so every build links.
+ * defines the union so every build links. test_osd_imp.c does the same with
+ * src/hal_osd.c, whose further symbols are the block at the end.
  *
  * Every one of them aborts. That is the point: nothing in test_isp_imp.c should
  * ever reach the SDK by accident -- the tests drive the argument checks and the
@@ -31,13 +32,14 @@
  *       -o /tmp/hi.o src/hal_isp.c
  *   nm -u /tmp/hi.o | awk '{print $2}' | grep ^IMP_
  *
- * the list is the union of all of them, LC_ALL=C sort -u.
+ * the list is the union of all of them, LC_ALL=C sort -u. The same for
+ * src/hal_osd.c and the block at the end.
  *
  * A stale list fails the link by name, which is the loud failure it should be.
  *
- * One symbol is deliberately absent: IMP_ISP_Tuning_SetBrightness, which
- * test_isp_imp.c defines itself as a recording fake, because proving that a legal
- * value still reaches the SDK needs a call that arrives rather than aborts.
+ * One symbol of hal_isp.c is deliberately absent: IMP_ISP_Tuning_SetBrightness,
+ * which test_isp_imp.c defines itself as a recording fake, because proving that a
+ * legal value still reaches the SDK needs a call that arrives rather than aborts.
  * Anything else the suite grows a need for comes out of this list the same way.
  */
 
@@ -212,3 +214,26 @@ STUB(IMP_ISP_Tuning_WaitFrame)
 STUB(IMP_ISP_WDR_ENABLE)
 STUB(IMP_ISP_WDR_ENABLE_GET)
 STUB(IMP_ISP_WDR_ENABLE_Get)
+
+/*
+ * What src/hal_osd.c adds, for test_osd_imp.c. The region calls that suite fakes
+ * itself are absent: IMP_OSD_CreateRgn, RegisterRgn, SetRgnAttr, GetRgnAttr and
+ * SetGrpRgnAttr.
+ */
+STUB(IMP_ISP_Tuning_CreateOsdRgn)
+STUB(IMP_ISP_Tuning_DestroyOsdRgn)
+STUB(IMP_ISP_Tuning_SetMaskBlock)
+STUB(IMP_ISP_Tuning_SetOsdPoolSize)
+STUB(IMP_ISP_Tuning_SetOsdRgnAttr)
+STUB(IMP_ISP_Tuning_ShowOsdRgn)
+STUB(IMP_OSD_CreateGroup)
+STUB(IMP_OSD_DestroyGroup)
+STUB(IMP_OSD_DestroyRgn)
+STUB(IMP_OSD_GetGrpRgnAttr)
+STUB(IMP_OSD_MultiCamera_SetRgnAttr_ISP)
+STUB(IMP_OSD_SetRgnAttrWithTimestamp)
+STUB(IMP_OSD_ShowRgn)
+STUB(IMP_OSD_Start)
+STUB(IMP_OSD_Stop)
+STUB(IMP_OSD_UnRegisterRgn)
+STUB(IMP_OSD_UpdateRgnAttrData)
