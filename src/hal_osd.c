@@ -572,7 +572,14 @@ int hal_isp_osd_set_region_attr(void *ctx, int sensornum, int handle,
 #else
     /* T32/T41: nested chnOSDAttr, no chx/sensornum */
     asm_attr.stsinglepicAttr.chnOSDAttr.osd_type = IMP_ISP_PIC_ARGB_8888;
+#if defined(PLATFORM_T41)
+    /* The T41 headers number these types the other way round since 1.2.0: 0,
+     * which every other platform calls BGRA, is ARGB here. Sent as 13 the ISP
+     * took blue for alpha, and orange letters disappeared. */
+    asm_attr.stsinglepicAttr.chnOSDAttr.osd_argb_type = IMP_ISP_ARGB_TYPE_ARGB;
+#else
     asm_attr.stsinglepicAttr.chnOSDAttr.osd_argb_type = IMP_ISP_ARGB_TYPE_BGRA;
+#endif
     asm_attr.stsinglepicAttr.chnOSDAttr.osd_pixel_alpha_disable = IMPISP_TUNING_OPS_MODE_DISABLE;
     asm_attr.stsinglepicAttr.pic.pinum = handle;
     asm_attr.stsinglepicAttr.pic.osd_enable = 1;
