@@ -276,6 +276,20 @@ int hal_osd_update_region_data(void *ctx, int handle, const uint8_t *data)
     return ret;
 }
 
+#if defined(PLATFORM_T32) || defined(PLATFORM_T33)
+/* A picture region (PIC, PIC_RMEM), by its type in the SDK; false when it
+ * cannot be read, which keeps the global alpha. */
+static bool hal_osd_is_picture(int handle)
+{
+    IMPOSDRgnAttr rgn_attr;
+
+    memset(&rgn_attr, 0, sizeof(rgn_attr));
+    if (IMP_OSD_GetRgnAttr((IMPRgnHandle)handle, &rgn_attr) != 0)
+        return false;
+    return rgn_attr.type == OSD_REG_PIC || rgn_attr.type == OSD_REG_PIC_RMEM;
+}
+#endif
+
 /* ================================================================
  * hal_osd_show_region
  *
@@ -296,7 +310,19 @@ int hal_osd_show_region(void *ctx, int handle, int grp, int show, int layer)
     gattr.offPos.y = 0;
     gattr.scalex = 1.0f;
     gattr.scaley = 1.0f;
+#if defined(PLATFORM_T32) || defined(PLATFORM_T33)
+    /*
+     * T32/T33: with gAlphaEn = 1 the IPU blends a picture region whole at
+     * fgAlhpa and ignores the picture's own alpha: at 0xff every pixel is
+     * opaque in its own colour, the transparent ones too. An empty pixel is
+     * 0, so text sits on a black bar and a full-frame overlay blacks out
+     * the stream. Picture regions take per-pixel alpha; a cover keeps the
+     * global one, as it was.
+     */
+    gattr.gAlphaEn = hal_osd_is_picture(handle) ? 0 : 1;
+#else
     gattr.gAlphaEn = 1;
+#endif
     gattr.fgAlhpa = 0xff;
     gattr.bgAlhpa = 0;
     gattr.layer = layer;
