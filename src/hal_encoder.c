@@ -1189,7 +1189,11 @@ int hal_enc_set_rc_mode(void *ctx, int chn, rss_rc_mode_t mode, uint32_t bitrate
 /*
  * hal_enc_set_bitrate -- change bitrate dynamically.
  *
- * New SDK: IMP_Encoder_SetChnBitRate(chn, target, max)
+ * T31/T40/T41: IMP_Encoder_SetChnBitRate(chn, target, max), in bit/s
+ * T32/T33: the same call in kbit/s. CBR reads only the target and every
+ *          other mode only the max, which gets the bitrate itself: a channel
+ *          created without a max_bitrate, and hal_enc_set_rc_mode, do so too.
+ *          CVBR also has long-term rates, which this call cannot set.
  * Old SDK: must rebuild the full RC mode attr and call SetChnAttrRcMode.
  *          As a simplified fallback, we get the current RC attr, patch
  *          the bitrate field, and set it back.
@@ -1200,7 +1204,14 @@ int hal_enc_set_bitrate(void *ctx, int chn, uint32_t bitrate)
     int ret;
 
 #if defined(HAL_NEW_SDK)
+#if defined(HAL_HYBRID_SDK)
+    /* Divided as signed: libimp refuses a negative, and would take 4 Gbit/s */
+    int kbps = (int)bitrate / 1000;
+
+    ret = IMP_Encoder_SetChnBitRate(chn, kbps, kbps);
+#else
     ret = IMP_Encoder_SetChnBitRate(chn, (int)bitrate, (int)(bitrate * 4 / 3));
+#endif
     if (ret != 0)
         HAL_LOG_ERR("SetChnBitRate(%d, %u) failed: %d", chn, bitrate, ret);
     return ret;
