@@ -4,7 +4,8 @@
  * test_isp_imp.c builds the real src/hal_isp.c on the host for every Ingenic
  * platform (ISP_FAMILIES in the Makefile), which between them reference 148
  * IMP_* symbols that live in libimp on the camera and nowhere here. This file
- * defines the union so every build links.
+ * defines the union so every build links. test_enc_imp.c does the same with
+ * src/hal_encoder.c on ENC_FAMILIES; its symbols are the second list below.
  *
  * Every one of them aborts. That is the point: nothing in test_isp_imp.c should
  * ever reach the SDK by accident -- the tests drive the argument checks and the
@@ -31,7 +32,9 @@
  *       -o /tmp/hi.o src/hal_isp.c
  *   nm -u /tmp/hi.o | awk '{print $2}' | grep ^IMP_
  *
- * the list is the union of all of them, LC_ALL=C sort -u.
+ * the list is the union of all of them, LC_ALL=C sort -u. For the second list,
+ * the same with src/hal_encoder.c and ENC_FAMILIES, less SetChnBitRate, which
+ * test_enc_imp.c fakes.
  *
  * A stale list fails the link by name, which is the loud failure it should be.
  *
@@ -212,3 +215,77 @@ STUB(IMP_ISP_Tuning_WaitFrame)
 STUB(IMP_ISP_WDR_ENABLE)
 STUB(IMP_ISP_WDR_ENABLE_GET)
 STUB(IMP_ISP_WDR_ENABLE_Get)
+
+/* src/hal_encoder.c */
+STUB(IMP_Encoder_CreateChn)
+STUB(IMP_Encoder_CreateGroup)
+STUB(IMP_Encoder_DestroyChn)
+STUB(IMP_Encoder_DestroyGroup)
+STUB(IMP_Encoder_FlushStream)
+STUB(IMP_Encoder_GetChnAttr)
+STUB(IMP_Encoder_GetChnAttrRcMode)
+STUB(IMP_Encoder_GetChnAveBitrate)
+STUB(IMP_Encoder_GetChnCrop)
+STUB(IMP_Encoder_GetChnEncType)
+STUB(IMP_Encoder_GetChnEvalInfo)
+STUB(IMP_Encoder_GetChnFrmRate)
+STUB(IMP_Encoder_GetChnGopAttr)
+STUB(IMP_Encoder_GetChnROI)
+STUB(IMP_Encoder_GetFd)
+STUB(IMP_Encoder_GetGDRCfg)
+STUB(IMP_Encoder_GetH264TransCfg)
+STUB(IMP_Encoder_GetH264Vui)
+STUB(IMP_Encoder_GetH265TransCfg)
+STUB(IMP_Encoder_GetH265Vui)
+STUB(IMP_Encoder_GetJpegQp)
+STUB(IMP_Encoder_GetMaxStreamCnt)
+STUB(IMP_Encoder_GetPool)
+STUB(IMP_Encoder_GetPskipCfg)
+STUB(IMP_Encoder_GetQpgMode)
+STUB(IMP_Encoder_GetSrdCfg)
+STUB(IMP_Encoder_GetStream)
+STUB(IMP_Encoder_GetStreamBufSize)
+STUB(IMP_Encoder_GetSuperFrameCfg)
+STUB(IMP_Encoder_InsertUserData)
+STUB(IMP_Encoder_PollingModuleStream)
+STUB(IMP_Encoder_PollingStream)
+STUB(IMP_Encoder_Query)
+STUB(IMP_Encoder_RegisterChn)
+STUB(IMP_Encoder_ReleaseStream)
+STUB(IMP_Encoder_RequestGDR)
+STUB(IMP_Encoder_RequestIDR)
+STUB(IMP_Encoder_RequestPskip)
+STUB(IMP_Encoder_SetChnAttrRcMode)
+STUB(IMP_Encoder_SetChnCrop)
+STUB(IMP_Encoder_SetChnEntropyMode)
+STUB(IMP_Encoder_SetChnFrmRate)
+STUB(IMP_Encoder_SetChnGopAttr)
+STUB(IMP_Encoder_SetChnGopLength)
+STUB(IMP_Encoder_SetChnMapRoi)
+STUB(IMP_Encoder_SetChnMaxPictureSize)
+STUB(IMP_Encoder_SetChnQp)
+STUB(IMP_Encoder_SetChnQpBounds)
+STUB(IMP_Encoder_SetChnQpBoundsPerFrame)
+STUB(IMP_Encoder_SetChnQpIPDelta)
+STUB(IMP_Encoder_SetChnQpgAI)
+STUB(IMP_Encoder_SetChnROI)
+STUB(IMP_Encoder_SetChnResizeMode)
+STUB(IMP_Encoder_SetDefaultParam)
+STUB(IMP_Encoder_SetGDRCfg)
+STUB(IMP_Encoder_SetGOPSize)
+STUB(IMP_Encoder_SetH264TransCfg)
+STUB(IMP_Encoder_SetH264Vui)
+STUB(IMP_Encoder_SetH265TransCfg)
+STUB(IMP_Encoder_SetH265Vui)
+STUB(IMP_Encoder_SetJpegQp)
+STUB(IMP_Encoder_SetMaxStreamCnt)
+STUB(IMP_Encoder_SetPool)
+STUB(IMP_Encoder_SetPskipCfg)
+STUB(IMP_Encoder_SetQpgMode)
+STUB(IMP_Encoder_SetSrdCfg)
+STUB(IMP_Encoder_SetStreamBufSize)
+STUB(IMP_Encoder_SetSuperFrameCfg)
+STUB(IMP_Encoder_SetbufshareChn)
+STUB(IMP_Encoder_StartRecvPic)
+STUB(IMP_Encoder_StopRecvPic)
+STUB(IMP_Encoder_UnRegisterChn)
