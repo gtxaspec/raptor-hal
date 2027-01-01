@@ -331,7 +331,7 @@ static int i6c_osd_try_attach(infinity6c_state_t *st, int handle, infinity6c_osd
     bool on_venc = false;
     int ret;
 
-    if (r->attached || r->grp < 0)
+    if (r->attached || r->grp < 0 || !r->made)
         return RSS_OK;
     if (!i6c_osd_target_port(st, r, &port, &on_venc)) {
         /*
@@ -355,13 +355,16 @@ static int i6c_osd_try_attach(infinity6c_state_t *st, int handle, infinity6c_osd
 
     ret = st->rgn.attach(I6C_SOC_ID, (unsigned int)handle, &port, &chn);
     if (ret) {
-        HAL_LOG_WARN("MI_RGN_AttachToChn(region %d, %s %u) failed: %#x", handle,
-                     on_venc ? "VENC chn" : "SCL port", on_venc ? port.chn_id : port.port_id,
-                     (unsigned int)ret);
+        if (!r->refused)
+            HAL_LOG_WARN("MI_RGN_AttachToChn(region %d, %s %u) failed: %#x", handle,
+                         on_venc ? "VENC chn" : "SCL port", on_venc ? port.chn_id : port.port_id,
+                         (unsigned int)ret);
+        r->refused = true;
         return RSS_ERR_IO;
     }
 
     r->attached = true;
+    r->refused = false;
     HAL_LOG_DBG("osd: region %d attached to %s %u (group %d), layer %d, alpha bg/fg %u/%u", handle,
                 on_venc ? "VENC chn" : "SCL port", on_venc ? port.channel : port.port, r->grp,
                 r->layer, r->bg_alpha, r->fg_alpha);
@@ -408,11 +411,14 @@ static int i6c_osd_push_chn(infinity6c_state_t *st, int handle, infinity6c_osd_r
     return RSS_OK;
 }
 
-/* Create the MI region behind a tracked slot. */
+/* Create the MI region behind a tracked slot, if MI does not have it. */
 static int i6c_osd_create_mi(infinity6c_state_t *st, int handle, infinity6c_osd_region_t *r)
 {
     mi3_rgn_attr_t cnf;
     int ret;
+
+    if (r->made)
+        return RSS_OK;
 
     memset(&cnf, 0, sizeof(cnf));
     cnf.type = r->type == RSS_OSD_COVER ? MI3_RGN_TYPE_COVER : MI3_RGN_TYPE_OSD;
@@ -422,11 +428,15 @@ static int i6c_osd_create_mi(infinity6c_state_t *st, int handle, infinity6c_osd_
 
     ret = st->rgn.create(I6C_SOC_ID, (unsigned int)handle, &cnf);
     if (ret) {
-        HAL_LOG_ERR("MI_RGN_Create(region %d, %dx%d, %s) failed: %#x", handle, r->width, r->height,
-                    i6c_osd_fmt_name(st->rgn_fmt), (unsigned int)ret);
+        if (!r->refused)
+            HAL_LOG_ERR("MI_RGN_Create(region %d, %dx%d, %s) failed: %#x", handle, r->width,
+                        r->height, i6c_osd_fmt_name(st->rgn_fmt), (unsigned int)ret);
+        r->refused = true;
         return RSS_ERR_IO;
     }
 
+    r->made = true;
+    r->refused = false;
     return RSS_OK;
 }
 
@@ -468,7 +478,8 @@ void i6c_osd_release_all(infinity6c_state_t *st)
             continue;
 
         i6c_osd_detach(st, i, r);
-        st->rgn.destroy(I6C_SOC_ID, (unsigned int)i);
+        if (r->made)
+            st->rgn.destroy(I6C_SOC_ID, (unsigned int)i);
         free(r->bmp);
         memset(r, 0, sizeof(*r));
     }
@@ -643,7 +654,7 @@ int hal_osd_destroy_region(void *ctx, int handle)
 
     i6c_osd_detach(st, handle, r);
 
-    ret = st->rgn.destroy(I6C_SOC_ID, (unsigned int)handle);
+    ret = r->made ? st->rgn.destroy(I6C_SOC_ID, (unsigned int)handle) : 0;
     if (ret)
         HAL_LOG_WARN("MI_RGN_Destroy(region %d) failed: %#x", handle, (unsigned int)ret);
 
@@ -709,7 +720,6 @@ int hal_osd_set_region_attr(void *ctx, int handle, const rss_osd_region_t *attr)
     infinity6c_state_t *st = osd_state(ctx);
     infinity6c_osd_region_t *r = i6c_osd_region(st, handle);
     bool resized;
-    int grp;
     int ret;
 
     if (!st || !attr)
@@ -729,31 +739,32 @@ int hal_osd_set_region_attr(void *ctx, int handle, const rss_osd_region_t *attr)
     r->bg_alpha = attr->bg_alpha;
     r->cover_color = attr->cover_color;
 
-    if (!resized)
+    if (!resized && r->attached)
         return i6c_osd_push_chn(st, handle, r);
 
-    grp = r->grp;
-    i6c_osd_detach(st, handle, r);
-    st->rgn.destroy(I6C_SOC_ID, (unsigned int)handle);
+    if (resized) {
+        i6c_osd_detach(st, handle, r);
+        if (r->made)
+            st->rgn.destroy(I6C_SOC_ID, (unsigned int)handle);
+        r->made = false;
+        r->refused = false;
 
-    r->type = attr->type;
-    r->width = attr->width;
-    r->height = attr->height;
+        r->type = attr->type;
+        r->width = attr->width;
+        r->height = attr->height;
 
-    /* The old bitmap is the wrong size now; the next update reallocates. */
-    free(r->bmp);
-    r->bmp = NULL;
-    r->bmp_size = 0;
-    r->bmp_logged = false;
-
-    ret = i6c_osd_create_mi(st, handle, r);
-    if (ret) {
+        /* The old bitmap is the wrong size now; the next update reallocates. */
         free(r->bmp);
-        memset(r, 0, sizeof(*r));
-        return ret;
+        r->bmp = NULL;
+        r->bmp_size = 0;
+        r->bmp_logged = false;
     }
 
-    r->grp = grp;
+    /* Where MI refuses, the handle stays the caller's, and the next call with a
+     * size or a picture tries again. */
+    ret = i6c_osd_create_mi(st, handle, r);
+    if (ret)
+        return ret;
 
     return i6c_osd_try_attach(st, handle, r);
 }
@@ -830,6 +841,9 @@ int hal_osd_update_region_data(void *ctx, int handle, const uint8_t *data)
          * has no bitmap for it. */
         return RSS_ERR_NOTSUP;
     }
+    ret = i6c_osd_create_mi(st, handle, r);
+    if (ret)
+        return ret;
 
     pixels = r->width * r->height;
     need = (size_t)pixels * i6c_osd_bpp(st->rgn_fmt);
@@ -863,7 +877,7 @@ int hal_osd_update_region_data(void *ctx, int handle, const uint8_t *data)
                     i6c_osd_fmt_name(st->rgn_fmt));
     }
 
-    return RSS_OK;
+    return i6c_osd_try_attach(st, handle, r);
 }
 
 /*

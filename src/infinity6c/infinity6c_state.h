@@ -387,8 +387,10 @@ typedef struct {
     unsigned int cover_color;
 
     int grp;
+    bool made; /* MI has the region; not so after it refused one of this size */
     bool attached;
     bool show;
+    bool refused; /* Said once: MI refused to create or attach it. */
     /* Said once: a cover region whose stream has no cover layer to attach it to. */
     bool cover_declined;
 
