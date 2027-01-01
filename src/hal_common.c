@@ -1586,7 +1586,8 @@ static int hal_init(void *ctx, const rss_multi_sensor_config_t *multi_cfg)
 #endif
 #if defined(PLATFORM_T23) || defined(PLATFORM_T32) || defined(PLATFORM_T33) ||                     \
     defined(PLATFORM_T40) || defined(PLATFORM_T41)
-    IMP_ISP_Tuning_SetOsdPoolSize((int)c->osd_pool_size);
+    IMP_ISP_Tuning_SetOsdPoolSize(c->isp_osd_pool_size > 0 ? c->isp_osd_pool_size
+                                                           : (int)c->osd_pool_size);
 #endif
 
     /* Step 6: init system (must be before EnableTuning — prudynt order) */

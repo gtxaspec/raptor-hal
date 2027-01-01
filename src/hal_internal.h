@@ -265,6 +265,7 @@ struct rss_hal_ctx {
     /* OSD pool size — set via osd_set_pool_size before init */
     uint32_t osd_pool_size;
     uint32_t enc_pool_size; /* bitstream pool, 0 = SDK default */
+    int isp_osd_pool_size;  /* T23: ISP OSD pool, 0 = as large as osd_pool_size */
 
     /* Multi-sensor state */
     int sensor_count;
