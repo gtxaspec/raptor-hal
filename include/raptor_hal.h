@@ -1347,6 +1347,7 @@ typedef struct rss_hal_ops {
      * happens inside ISP hardware before framesource. Works with IVDC.
      * sensornum = sensor index (0, 1, 2). */
 
+    /* T23: before init, the pool init reserves; without the call as large as the IPU OSD's. */
     int (*isp_osd_set_pool_size)(void *ctx, int size);
     int (*isp_osd_create_region)(void *ctx, int sensornum, int *handle_out);
     int (*isp_osd_destroy_region)(void *ctx, int sensornum, int handle);

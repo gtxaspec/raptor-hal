@@ -500,6 +500,14 @@ int hal_osd_attach_to_group(void *ctx, int handle, int grp)
 
 int hal_isp_osd_set_pool_size(void *ctx, int size)
 {
+#if defined(PLATFORM_T23)
+    /* IMP_System_Init allocates the pool: a size given before is for hal_init */
+    rss_hal_ctx_t *c = (rss_hal_ctx_t *)ctx;
+    if (c && !c->initialized && size > 0) {
+        c->isp_osd_pool_size = size;
+        return RSS_OK;
+    }
+#endif
     (void)ctx;
 #ifdef HAL_HAS_ISP_OSD
     return IMP_ISP_Tuning_SetOsdPoolSize(size);
