@@ -148,9 +148,9 @@ static void test_tensors_are_what_rai_allocates(void)
         return;
     CHECK(!strcmp(hal_nn_backend(nn), "ipu"), "backend %s", hal_nn_backend(nn));
     CHECK(hal_nn_inputs(nn, &in, 1) == 1, "inputs");
-    CHECK(in.dtype == RSS_NN_U8 && in.dims[0] == IN_H && in.dims[1] == IN_W && in.dims[2] == 3,
+    CHECK(in.dtype == RSS_NN_NV12 && in.dims[0] == IN_H && in.dims[1] == IN_W && in.dims[2] == 3,
           "input %d x %d x %d", in.dims[0], in.dims[1], in.dims[2]);
-    CHECK(in.bytes == IN_W * IN_H * 3, "input bytes %zu", (size_t)in.bytes);
+    CHECK(in.bytes == IN_W * IN_H * 3 / 2, "input bytes %zu", (size_t)in.bytes);
     CHECK(hal_nn_outputs(nn, out, 3) == 2, "outputs");
     CHECK(out[0].dtype == RSS_NN_F32 && out[0].dims[0] == 4 && out[0].dims[1] == 8 &&
               out[0].dims[2] == 3 * PER,
@@ -165,8 +165,8 @@ static void test_tensors_are_what_rai_allocates(void)
  * row, column, anchor. */
 static void test_heads_are_reordered_and_dequantised(void)
 {
-    static uint8_t rgb[IN_W * IN_H * 3];
-    const void *in[1] = {rgb}, *out[3] = {0};
+    static uint8_t nv12[IN_W * IN_H * 3 / 2];
+    const void *in[1] = {nv12}, *out[3] = {0};
     rss_nn_t *nn;
 
     model_reset();
@@ -192,46 +192,29 @@ static void test_heads_are_reordered_and_dequantised(void)
     hal_nn_free(nn);
 }
 
-/* A flat image comes back as its own luma and chroma, full range. */
-static void test_rgb_becomes_nv12(void)
+/* A picture of the input's size reaches the device byte for byte. */
+static void test_an_nv12_picture_goes_in_as_it_is(void)
 {
-    static const struct {
-        uint8_t r, g, b, y, u, v;
-    } c[] = {
-        {0, 0, 0, 0, 128, 128},   {255, 255, 255, 255, 128, 128}, {128, 128, 128, 128, 128, 128},
-        {255, 0, 0, 77, 85, 255}, {0, 255, 0, 149, 43, 21},       {0, 0, 255, 29, 255, 107},
-    };
-    static uint8_t rgb[IN_W * IN_H * 3];
-    const void *in[1] = {rgb}, *out[3];
+    static uint8_t nv12[IN_W * IN_H * 3 / 2];
+    const void *in[1] = {nv12}, *out[3];
     rss_nn_t *nn;
 
     model_reset();
+    for (size_t i = 0; i < sizeof(nv12); i++)
+        nv12[i] = (uint8_t)(i * 7 + i / IN_W);
+    memset(g_nv12, 77, sizeof(g_nv12));
     nn = hal_nn_load("m.img");
-    if (!nn)
-        return;
-    for (size_t n = 0; n < sizeof(c) / sizeof(c[0]); n++) {
-        const uint8_t *uv = g_nv12 + IN_W * IN_H;
-
-        for (int i = 0; i < IN_W * IN_H; i++) {
-            rgb[i * 3] = c[n].r;
-            rgb[i * 3 + 1] = c[n].g;
-            rgb[i * 3 + 2] = c[n].b;
-        }
-        CHECK(hal_nn_run(nn, in, out) == RSS_OK, "run failed");
-        CHECK(abs(g_nv12[0] - c[n].y) <= 1 && g_nv12[IN_W * IN_H - 1] == g_nv12[0],
-              "colour %zu: y %d, want %d", n, g_nv12[0], c[n].y);
-        CHECK(abs(uv[0] - c[n].u) <= 1 && abs(uv[1] - c[n].v) <= 1,
-              "colour %zu: uv %d %d, want %d %d", n, uv[0], uv[1], c[n].u, c[n].v);
-        CHECK(!memcmp(uv, uv + IN_W * IN_H / 2 - 2, 2), "colour %zu: last uv differs", n);
-    }
+    CHECK(nn && hal_nn_run(nn, in, out) == RSS_OK, "run failed");
+    CHECK(!memcmp(g_nv12, nv12, sizeof(nv12)), "the device got another picture");
+    CHECK(g_nv12[sizeof(nv12)] == 77, "written past the picture");
     hal_nn_free(nn);
 }
 
 /* A tensor whose rows and height are padded: 64x32 as 96x48, chroma after row 48. */
 static void test_a_padded_input_is_laid_out(void)
 {
-    static uint8_t rgb[IN_W * IN_H * 3];
-    const void *in[1] = {rgb}, *out[3];
+    static uint8_t nv12[IN_W * IN_H * 3 / 2];
+    const void *in[1] = {nv12}, *out[3];
     const size_t stride = 96, rows = 48;
     rss_nn_t *nn;
 
@@ -239,7 +222,8 @@ static void test_a_padded_input_is_laid_out(void)
     g_desc.in[0].w_align = 48;
     g_desc.in[0].h_align = 48;
     g_desc.in[0].bytes = (unsigned)(stride * rows * 3 / 2);
-    memset(rgb, 200, sizeof(rgb));
+    memset(nv12, 200, IN_W * IN_H);
+    memset(nv12 + IN_W * IN_H, 90, IN_W * IN_H / 2);
     memset(g_nv12, 77, sizeof(g_nv12));
     nn = hal_nn_load("m.img");
     CHECK(nn && hal_nn_run(nn, in, out) == RSS_OK, "a padded input failed");
@@ -251,11 +235,14 @@ static void test_a_padded_input_is_laid_out(void)
             break;
         }
     }
-    for (size_t i = stride * rows; i < stride * rows * 3 / 2; i++)
-        if (g_nv12[i] != 128) {
-            CHECK(0, "chroma byte %zu is %d", i - stride * rows, g_nv12[i]);
+    for (size_t i = 0; i < stride * rows / 2; i++) {
+        int want = i % stride < IN_W && i / stride < IN_H / 2 ? 90 : 128;
+
+        if (g_nv12[stride * rows + i] != want) {
+            CHECK(0, "chroma %zu,%zu is %d", i % stride, i / stride, g_nv12[stride * rows + i]);
             break;
         }
+    }
     hal_nn_free(nn);
 }
 
@@ -305,8 +292,8 @@ static void test_other_models_are_refused(void)
 
 static void test_a_failed_run_is_reported(void)
 {
-    static uint8_t rgb[IN_W * IN_H * 3];
-    const void *in[1] = {rgb}, *out[3];
+    static uint8_t nv12[IN_W * IN_H * 3 / 2];
+    const void *in[1] = {nv12}, *out[3];
     rss_nn_t *nn;
 
     model_reset();
@@ -320,6 +307,168 @@ static void test_a_failed_run_is_reported(void)
     nn = hal_nn_load("m.img");
     CHECK(nn && hal_nn_run(nn, in, out) != RSS_OK, "a failed Invoke succeeded");
     hal_nn_free(nn);
+}
+
+/* ================================================================
+ * THE RESIZE
+ * ================================================================ */
+
+static rss_nn_tensor_t image(rss_nn_dtype_t dtype, int w, int h)
+{
+    rss_nn_tensor_t t;
+
+    hal_nn_tensor_set(&t, "image", dtype, h, w, 3);
+    return t;
+}
+
+/* A w x h frame with something in it: no two neighbours alike. */
+static uint8_t *frame(int w, int h)
+{
+    uint8_t *f = malloc((size_t)w * h * 3 / 2);
+
+    if (!f)
+        exit(1);
+    for (int i = 0; i < w * h * 3 / 2; i++)
+        f[i] = (uint8_t)((unsigned)i * 2654435761u >> 23);
+    return f;
+}
+
+/* Byte i of pixel x, y of a plane stretched to dw x dh: what the resize has to
+ * give, from the definition and in double. */
+static double stretched(const uint8_t *p, int sw, int sh, int n, int dw, int dh, int x, int y,
+                        int i)
+{
+    double fx = (x + 0.5) * sw / dw - 0.5, fy = (y + 0.5) * sh / dh - 0.5;
+    int x0, y0, x1, y1;
+
+    fx = fx < 0 ? 0 : fx > sw - 1 ? sw - 1 : fx;
+    fy = fy < 0 ? 0 : fy > sh - 1 ? sh - 1 : fy;
+    x0 = (int)fx, y0 = (int)fy;
+    x1 = x0 + 1 < sw ? x0 + 1 : x0;
+    y1 = y0 + 1 < sh ? y0 + 1 : y0;
+    fx -= x0, fy -= y0;
+#define AT(c, r) p[((size_t)(r) * sw + (c)) * n + i]
+    return (AT(x0, y0) * (1 - fx) + AT(x1, y0) * fx) * (1 - fy) +
+           (AT(x0, y1) * (1 - fx) + AT(x1, y1) * fx) * fy;
+#undef AT
+}
+
+static void test_an_nv12_input_gets_an_nv12_resize(void)
+{
+    static const int s[][4] = {
+        {960, 540, 800, 480},  {640, 360, 800, 480}, {1280, 720, 800, 480}, {800, 480, 800, 480},
+        {1280, 960, 640, 480}, {640, 480, 800, 480}, {2, 2, 64, 32},        {64, 32, 2, 2},
+    };
+
+    for (size_t n = 0; n < sizeof(s) / sizeof(s[0]); n++) {
+        int sw = s[n][0], sh = s[n][1], dw = s[n][2], dh = s[n][3];
+        rss_nn_tensor_t in = image(RSS_NN_NV12, dw, dh);
+        rss_nn_resize_t *r = hal_nn_resize_for(&in, sw, sh);
+        uint8_t *src = frame(sw, sh), *dst = malloc(in.bytes + 1);
+        double worst = 0;
+
+        CHECK(r && dst, "%dx%d to %dx%d: none", sw, sh, dw, dh);
+        if (!r || !dst)
+            exit(1);
+        dst[in.bytes] = 77;
+        /* twice: nothing of one frame is left for the next */
+        memset(src, 0, (size_t)sw * sh * 3 / 2);
+        CHECK(hal_nn_resize_nv12(r, src, dst) == RSS_OK, "resize failed");
+        free(src);
+        src = frame(sw, sh);
+        CHECK(hal_nn_resize_nv12(r, src, dst) == RSS_OK, "resize failed");
+        CHECK(dst[in.bytes] == 77, "%dx%d to %dx%d: written past the end", sw, sh, dw, dh);
+        for (int k = 0; k < 2; k++) {
+            const uint8_t *sp = k ? src + (size_t)sw * sh : src, *dp = k ? dst + dw * dh : dst;
+
+            for (int y = 0; y < dh >> k; y++)
+                for (int x = 0; x < dw >> k; x++)
+                    for (int i = 0; i <= k; i++) {
+                        double e = fabs(*dp++ - stretched(sp, sw >> k, sh >> k, k + 1, dw >> k,
+                                                          dh >> k, x, y, i));
+                        worst = e > worst ? e : worst;
+                    }
+        }
+        CHECK(worst < 1.0, "%dx%d to %dx%d: off by %.2f", sw, sh, dw, dh, worst);
+        if (sw == dw && sh == dh)
+            CHECK(!memcmp(src, dst, in.bytes), "the same size changed the picture");
+        hal_nn_resize_free(r);
+        free(src);
+        free(dst);
+    }
+}
+
+/* The boxes keep their place: a grey frame gives the same picture through both
+ * resizes. */
+static void test_both_resizes_line_up(void)
+{
+    enum { SW = 960, SH = 540, DW = 800, DH = 480 };
+    rss_nn_tensor_t yuv = image(RSS_NN_NV12, DW, DH), rgb = image(RSS_NN_U8, DW, DH);
+    rss_nn_resize_t *a = hal_nn_resize_for(&yuv, SW, SH), *b = hal_nn_resize_for(&rgb, SW, SH);
+    rss_nn_resize_t *c = hal_nn_resize_create(SW, SH, DW, DH);
+    uint8_t *src = frame(SW, SH), *pa = malloc(yuv.bytes), *pb = malloc(rgb.bytes);
+    uint8_t *pc = malloc(rgb.bytes);
+    int worst = 0;
+
+    if (!a || !b || !c || !pa || !pb || !pc) {
+        CHECK(0, "no resize");
+        exit(1);
+    }
+    CHECK(hal_nn_resize_nv12(b, src, pb) == RSS_OK && hal_nn_resize_nv12(c, src, pc) == RSS_OK,
+          "resize failed");
+    CHECK(!memcmp(pb, pc, rgb.bytes), "a U8 input gets another picture than before");
+    memset(src + SW * SH, 128, SW * SH / 2);
+    CHECK(hal_nn_resize_nv12(a, src, pa) == RSS_OK && hal_nn_resize_nv12(b, src, pb) == RSS_OK,
+          "resize failed");
+    for (int i = 0; i < DW * DH; i++) {
+        int e = abs(pa[i] - pb[i * 3]);
+        worst = e > worst ? e : worst;
+    }
+    CHECK(worst <= 1, "luma off by %d", worst);
+    hal_nn_resize_free(a);
+    hal_nn_resize_free(b);
+    hal_nn_resize_free(c);
+    free(src);
+    free(pa);
+    free(pb);
+    free(pc);
+}
+
+static void test_a_resize_that_cannot_be(void)
+{
+    rss_nn_tensor_t in = image(RSS_NN_NV12, 800, 480), bad;
+
+    CHECK(!hal_nn_resize_for(NULL, 960, 540), "no input");
+    CHECK(!hal_nn_resize_for(&in, 959, 540), "an odd width");
+    CHECK(!hal_nn_resize_for(&in, 960, 541), "an odd height");
+    CHECK(!hal_nn_resize_for(&in, 0, 540), "no width");
+    CHECK(!hal_nn_resize_for(&in, 960, 0), "no height");
+    CHECK(!hal_nn_resize_for(&in, -2, 540), "a negative width");
+    CHECK(!hal_nn_resize_for(&in, 8194, 540), "too wide");
+    CHECK(!hal_nn_resize_for(&in, 960, 8194), "too high");
+    bad = image(RSS_NN_NV12, 8194, 480);
+    CHECK(!hal_nn_resize_for(&bad, 960, 540), "an input too wide");
+    bad = image(RSS_NN_NV12, 800, 8194);
+    CHECK(!hal_nn_resize_for(&bad, 960, 540), "an input too high");
+    bad = image(RSS_NN_NV12, 0, 480);
+    CHECK(!hal_nn_resize_for(&bad, 960, 540), "an input without width");
+    bad = image(RSS_NN_NV12, 800, 0);
+    CHECK(!hal_nn_resize_for(&bad, 960, 540), "an input without height");
+    bad = image(RSS_NN_NV12, 801, 480);
+    CHECK(!hal_nn_resize_for(&bad, 960, 540), "an odd input");
+    bad = image(RSS_NN_F32, 800, 480);
+    CHECK(!hal_nn_resize_for(&bad, 960, 540), "a float input");
+    bad = in;
+    bad.rank = 2;
+    CHECK(!hal_nn_resize_for(&bad, 960, 540), "a tensor that is no image");
+    bad = image(RSS_NN_U8, 800, 480);
+    bad.dims[2] = 1;
+    CHECK(!hal_nn_resize_for(&bad, 960, 540), "a grey input");
+    bad = in;
+    bad.dims[2] = 1;
+    CHECK(!hal_nn_resize_for(&bad, 960, 540), "an NV12 input of one channel");
+    CHECK(hal_nn_resize_nv12(NULL, NULL, NULL) != RSS_OK, "no resize");
+    hal_nn_resize_free(NULL);
 }
 
 /* ================================================================
@@ -609,10 +758,13 @@ int main(void)
 {
     test_tensors_are_what_rai_allocates();
     test_heads_are_reordered_and_dequantised();
-    test_rgb_becomes_nv12();
+    test_an_nv12_picture_goes_in_as_it_is();
     test_a_padded_input_is_laid_out();
     test_other_models_are_refused();
     test_a_failed_run_is_reported();
+    test_an_nv12_input_gets_an_nv12_resize();
+    test_both_resizes_line_up();
+    test_a_resize_that_cannot_be();
     test_a_vendor_call_that_fails_closes_the_rest();
     test_the_working_buffer_is_the_models();
     test_the_model_is_read_whole();

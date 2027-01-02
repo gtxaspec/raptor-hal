@@ -244,7 +244,8 @@ $(error IPUD=1 and JZDL_INCLUDE are mutually exclusive)
 endif
 NN_SRCS := src/hal_nn.c src/hal_nn_ipu.c src/infinity6c/ipu/ipu_rt.c src/hal_ivs_yolo.c src/hal_log.c \
            src/ojzdl/ojzdl_resize.c
-src/hal_nn.o: CFLAGS += -DHAL_NN_IPU
+# -O2: the NV12 resize takes half the time it does at -Os (measured)
+src/hal_nn.o: CFLAGS += -DHAL_NN_IPU -O2
 src/hal_nn_ipu.o src/infinity6c/ipu/ipu_rt.o: CFLAGS += -D_POSIX_C_SOURCE=200809L -I$(CURDIR)/src/infinity6c/ipu
 endif
 

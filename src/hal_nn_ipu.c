@@ -1,13 +1,12 @@
 /*
  * hal_nn_ipu.c -- the Infinity6C IPU backend of libraptor_hal_nn (IPUD=1)
  *
- * The model input is one NV12 tensor. The caller passes the RGB image
- * hal_nn_resize_nv12 writes (rai allocates nn->in[0].bytes and fills that
- * image), and this backend converts it to NV12 for the device. 1..3 INT16
- * YOLOv5 heads come back as F32 HWC tensors, the layout hal_nn_yolo_decode
- * reads. The backend does not open a scaler port and does not decode. The IPU
- * device is opened with the model and closed with it: one model at a time in a
- * process.
+ * The model input is one NV12 tensor, and the caller passes a packed NV12
+ * picture of its size: a frame as it is, or what hal_nn_resize_for's resize
+ * writes. 1..3 INT16 YOLOv5 heads come back as F32 HWC tensors, the layout
+ * hal_nn_yolo_decode reads. The backend does not open a scaler port and does
+ * not decode. The IPU device is opened with the model and closed with it: one
+ * model at a time in a process.
  *
  * Copyright (C) 2026 Thingino Project
  * SPDX-License-Identifier: MIT
@@ -33,7 +32,6 @@ typedef struct {
     int nheads;
     int gh[IPU_MAX_HEADS], gw[IPU_MAX_HEADS], na[IPU_MAX_HEADS], per;
     float *head[IPU_MAX_HEADS];
-    uint8_t *nv12; /* the converted model input, owned here */
 } ipu_ctx_t;
 
 static void be_free(void *ctx)
@@ -44,52 +42,8 @@ static void be_free(void *ctx)
         return;
     for (int k = 0; k < IPU_MAX_HEADS; k++)
         free(c->head[k]);
-    free(c->nv12);
     ipu_rt_close(&c->rt);
     free(c);
-}
-
-static int clamp_u8(int v)
-{
-    return v < 0 ? 0 : (v > 255 ? 255 : v);
-}
-
-/* Inverse of ojzdl_resize_nv12's full-range matrix, so a neutral pixel
- * comes back as the luma the resize was given. UV is the mean of the 2x2. */
-static void rgb_to_nv12(const uint8_t *rgb, uint8_t *nv12, int w, int h)
-{
-    uint8_t *y = nv12;
-    uint8_t *uv = nv12 + (size_t)w * h;
-
-    for (int row = 0; row < h; row++) {
-        const uint8_t *s = rgb + (size_t)row * w * 3;
-        for (int col = 0; col < w; col++) {
-            int r = s[0], g = s[1], b = s[2];
-            y[(size_t)row * w + col] = (uint8_t)clamp_u8((77 * r + 150 * g + 29 * b + 128) >> 8);
-            s += 3;
-        }
-    }
-    for (int row = 0; row < h; row += 2) {
-        for (int col = 0; col < w; col += 2) {
-            int r = 0, g = 0, b = 0, u, v;
-            for (int dy = 0; dy < 2; dy++) {
-                const uint8_t *s = rgb + ((size_t)(row + dy) * w + col) * 3;
-                for (int dx = 0; dx < 2; dx++) {
-                    r += s[0];
-                    g += s[1];
-                    b += s[2];
-                    s += 3;
-                }
-            }
-            r /= 4;
-            g /= 4;
-            b /= 4;
-            u = ((-43 * r - 85 * g + 128 * b + 128) >> 8) + 128;
-            v = ((128 * r - 107 * g - 21 * b + 128) >> 8) + 128;
-            uv[(size_t)(row / 2) * w + col] = (uint8_t)clamp_u8(u);
-            uv[(size_t)(row / 2) * w + col + 1] = (uint8_t)clamp_u8(v);
-        }
-    }
 }
 
 /* out[(gy * gw + gx) * (na * per) + a * per + i] = (q - zp) * scale */
@@ -180,11 +134,6 @@ static int be_load(struct rss_nn *nn, const char *path)
         be_free(c);
         return RSS_ERR;
     }
-    c->nv12 = malloc((size_t)c->in_w * (size_t)c->in_h * 3 / 2);
-    if (!c->nv12) {
-        be_free(c);
-        return RSS_ERR;
-    }
     c->nheads = (int)c->rt.desc.n_out;
     if (c->nheads < 1 || c->nheads > IPU_MAX_HEADS || c->rt.desc.out[0].ndim != 5 ||
         c->rt.desc.out[0].dims[4] < 6 || c->rt.desc.out[0].dims[4] > IPU_MAX_PER) {
@@ -194,7 +143,7 @@ static int be_load(struct rss_nn *nn, const char *path)
     }
     per = (int)c->rt.desc.out[0].dims[4];
     c->per = per;
-    hal_nn_tensor_set(&nn->in[0], "image", RSS_NN_U8, c->in_h, c->in_w, 3);
+    hal_nn_tensor_set(&nn->in[0], "image", RSS_NN_NV12, c->in_h, c->in_w, 3);
     nn->nin = 1;
 
     for (int k = 0; k < c->nheads; k++) {
@@ -228,8 +177,7 @@ static int be_run(void *ctx, const void *const *in, const void **out)
 
     if (!in || !in[0])
         return RSS_ERR;
-    rgb_to_nv12(in[0], c->nv12, c->in_w, c->in_h);
-    if (ipu_rt_load_nv12(&c->rt, c->nv12, (unsigned)c->in_w, (unsigned)c->in_h) ||
+    if (ipu_rt_load_nv12(&c->rt, in[0], (unsigned)c->in_w, (unsigned)c->in_h) ||
         ipu_rt_invoke(&c->rt))
         return RSS_ERR;
     for (int k = 0; k < c->nheads; k++) {
