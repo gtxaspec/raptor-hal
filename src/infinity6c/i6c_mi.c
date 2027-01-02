@@ -160,6 +160,10 @@ static const i6c_sym_desc sys_syms[] = {
     OPT(i6c_sys_api, get_cur_pts, "MI_SYS_GetCurPts"),
     OPT(i6c_sys_api, init_pts_base, "MI_SYS_InitPtsBase"),
     OPT(i6c_sys_api, sync_pts, "MI_SYS_SyncPts"),
+    OPT(i6c_sys_api, get_buf, "MI_SYS_ChnOutputPortGetBuf"),
+    OPT(i6c_sys_api, put_buf, "MI_SYS_ChnOutputPortPutBuf"),
+    OPT(i6c_sys_api, get_fd, "MI_SYS_GetFd"),
+    OPT(i6c_sys_api, close_fd, "MI_SYS_CloseFd"),
 };
 
 static const i6c_lib_desc snr_libs[] = {

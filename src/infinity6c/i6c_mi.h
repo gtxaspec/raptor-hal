@@ -42,6 +42,11 @@ typedef struct {
     int (*get_cur_pts)(uint16_t soc_id, uint64_t *pts);
     int (*init_pts_base)(uint16_t soc_id, uint64_t base);
     int (*sync_pts)(uint16_t soc_id, uint64_t pts);
+    /* Raw frames of an output port (hal_rawframe.c). These take no SoC id. */
+    int (*get_buf)(mi3_chn_port_t *port, void *info, int32_t *handle);
+    int (*put_buf)(int32_t handle);
+    int (*get_fd)(mi3_chn_port_t *port, int32_t *fd);
+    int (*close_fd)(int32_t fd);
 } i6c_sys_api;
 
 /* Sensor (libmi_sensor.so). The pad id comes first. */

@@ -24,6 +24,7 @@
 #                     src/ojzdl (no libjzdl, no libstdc++); exclusive with JZDL_INCLUDE
 #   URANUS_INCLUDE  - Path to Magik Uranus nna2 headers (T41): build hal_jzdl_* on the
 #                     NNA through Ingenic's Uranus runtime; exclusive with JZDL_INCLUDE
+#   IPUD            - Set to 1 (INFINITY6C) to build libraptor_hal_nn.a on the IPU
 #   DEBUG           - Set to 1 for debug build
 #   V               - Set to 1 for verbose output
 
@@ -221,6 +222,7 @@ endif
 ifeq ($(SIGMASTAR),1)
 CORE_SRCS  := src/infinity6c/hal_caps.c src/infinity6c/i6c_mi.c
 VIDEO_SRCS := src/infinity6c/hal_framesource.c \
+              src/infinity6c/hal_rawframe.c \
               src/infinity6c/hal_encoder.c \
               src/infinity6c/hal_isp.c \
               src/infinity6c/hal_osd.c \
@@ -228,6 +230,23 @@ VIDEO_SRCS := src/infinity6c/hal_framesource.c \
 AUDIO_SRCS := src/infinity6c/hal_audio.c
 CXX_SRCS   :=
 NN_SRCS    :=
+endif
+
+# IPUD=1 (SigmaStar only): libraptor_hal_nn on the Infinity6C IPU, for rai.
+# After the SigmaStar source lists, which clear NN_SRCS.
+IPUD ?=
+ifeq ($(IPUD),1)
+ifeq ($(SIGMASTAR)$(filter clean,$(MAKECMDGOALS)),)
+$(error IPUD=1 is for SigmaStar (Infinity6C), not PLATFORM=$(PLATFORM))
+endif
+ifneq ($(JZDL_INCLUDE),)
+$(error IPUD=1 and JZDL_INCLUDE are mutually exclusive)
+endif
+NN_SRCS := src/hal_nn.c src/hal_nn_ipu.c src/infinity6c/ipu/ipu_rt.c src/hal_ivs_yolo.c src/hal_log.c \
+           src/ojzdl/ojzdl_resize.c
+# -O2: the NV12 resize takes half the time it does at -Os (measured)
+src/hal_nn.o: CFLAGS += -DHAL_NN_IPU -O2
+src/hal_nn_ipu.o src/infinity6c/ipu/ipu_rt.o: CFLAGS += -D_POSIX_C_SOURCE=200809L -I$(CURDIR)/src/infinity6c/ipu
 endif
 
 CORE_OBJS  := $(CORE_SRCS:.c=.o)
@@ -313,8 +332,10 @@ libraptor_hal_nn.a: $(NN_OBJS)
 clean:
 	@echo "  CLEAN"
 	$(Q)rm -f $(ALL_OBJS) $(DEPS) src/hal_v4l2.o src/hal_v4l2.d src/hal_novatek.o src/hal_novatek.d \
+		$(foreach f,hal_nn hal_nn_ipu hal_ivs_yolo hal_log ojzdl/ojzdl_resize,src/$(f).o src/$(f).d) \
 		$(LIB_VIDEO) $(LIB_AUDIO) libraptor_hal_nn.a
-	$(Q)rm -f src/infinity6c/*.o src/infinity6c/*.d src/infinity6c/.mi3-abi-checked
+	$(Q)rm -f src/infinity6c/*.o src/infinity6c/*.d src/infinity6c/.mi3-abi-checked \
+		src/infinity6c/ipu/*.o src/infinity6c/ipu/*.d
 
 info:
 	@echo "Platform:        $(PLATFORM)"

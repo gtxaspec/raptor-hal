@@ -246,6 +246,7 @@ typedef struct {
      * enable. See i6c_bind_scl_to_venc.
      */
     bool shadow;
+    unsigned short sub_w, sub_h; /* a shadow's size, for its raw frames */
 
     /*
      * The SCL output port at this index belongs to a snapshot channel rather
@@ -266,6 +267,21 @@ typedef struct {
     mi3_pixel_format_t pixfmt;
 } infinity6c_fs_chn_t;
 
+/* The one framesource channel whose raw frames are being read (hal_rawframe.c),
+ * none while depth is 0. */
+typedef struct {
+    int depth;
+    int chn;
+    int port;    /* the SCL output port they come from */
+    bool shared; /* the stream's own port (RSS_I6C_SUB_SOURCE=port), not one taken for it */
+    int fd;
+    unsigned short width;
+    unsigned short height;
+    int32_t handle;
+    bool held;
+    uint8_t *packed; /* for a frame MI does not hand over packed */
+} infinity6c_raw_t;
+
 typedef struct {
     bool created;
     bool receiving;
@@ -284,7 +300,8 @@ typedef struct {
      * Whether this channel holds the SCL output ring. The first H.26x channel on
      * the codec engine takes it (SCL port -> VENC main, HW_RING); a later H.26x
      * channel is a sub that cascades off the main in VENC rather than binding SCL
-     * again, and JPEG is frame-based off its own port. See i6c_bind_scl_to_venc.
+     * again (with RSS_I6C_SUB_SOURCE=port it has an SCL port of its own), and JPEG
+     * is frame-based off its own port. See i6c_bind_scl_to_venc.
      */
     bool uses_ring;
 
@@ -485,6 +502,21 @@ typedef struct {
     int scl_video_port;
 
     /*
+     * The SCL output port a framesource channel really drives, -1 when it is the
+     * port of the same number (every channel, unless RSS_I6C_SUB_SOURCE=port gave a
+     * second video stream a frame-mode port of its own; see
+     * hal_fs_create_channel). Read through i6c_fs_port.
+     */
+    int fs_port_of[I6C_MAX_CHN];
+
+    /*
+     * The channel is a VENC cascade and has no scaler port of its own. Kept
+     * off fs[].shadow: that slot may be another channel's live port
+     * (RSS_I6C_SUB_SOURCE=port stores the sub in fs[2]) or a snapshot.
+     */
+    bool fs_cascade[I6C_MAX_CHN];
+
+    /*
      * ISP tuning. iq_file is the per-sensor IQ bin found on disk when the
      * pipeline came up, empty if none. A load issued during bring-up does not
      * survive, and arming CUS3A resets the AE envelope over one that has, so the
@@ -542,6 +574,7 @@ typedef struct {
     infinity6c_osd_region_t osd[I6C_OSD_REGION_MAX];
 
     infinity6c_fs_chn_t fs[I6C_MAX_CHN];
+    infinity6c_raw_t raw;
     infinity6c_venc_chn_t enc[I6C_MAX_CHN];
 
     /*
@@ -643,15 +676,19 @@ void i6c_set_output_depth(infinity6c_state_t *st, mi3_module_t mod, unsigned int
 
 /*
  * SCL output ports for a consumer that is not a raptor framesource channel --
- * a JPEG snapshot channel, which rvd never creates a framesource for.
- * (hal_framesource.c)
+ * a JPEG snapshot channel, which rvd never creates a framesource for, or a
+ * reader of raw frames. (hal_framesource.c)
  */
-int i6c_fs_spare_port(const infinity6c_state_t *st, unsigned int width);
-int i6c_fs_snapshot_port(infinity6c_state_t *st, int port, unsigned short width,
-                         unsigned short height, mi3_pixel_format_t pixfmt);
+int i6c_fs_take_port(infinity6c_state_t *st, unsigned short width, unsigned short height,
+                     mi3_pixel_format_t pixfmt, bool highest);
 int i6c_fs_port_ifc(infinity6c_state_t *st, int port);
 int i6c_fs_enable_port(infinity6c_state_t *st, int port);
+int i6c_fs_disable_port(infinity6c_state_t *st, int port);
+int i6c_fs_port(const infinity6c_state_t *st, int chn);
 void i6c_fs_release_port(infinity6c_state_t *st, int port);
+
+/* Stop reading a channel's raw frames, if they are being read (hal_rawframe.c). */
+void i6c_raw_close(infinity6c_state_t *st, int chn);
 
 /*
  * Load the per-sensor IQ tuning on the first delivered frame (hal_framesource.c).

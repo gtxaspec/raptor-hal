@@ -17,8 +17,8 @@
  * Scope: the capture and encode datapath, ISP tuning, OSD, and audio input. The
  * vtable publishes only what is implemented -- RSS_HAL_CALL NULL-guards every
  * entry and returns RSS_ERR_NOTSUP, so an absent subsystem needs no stub and no
- * file. hal_caps.c declares the matching zeroes. What is still absent: raw frame
- * readback, IVS, and the whole audio *output* half.
+ * file. hal_caps.c declares the matching zeroes. What is still absent: IVS, and
+ * the whole audio *output* half.
  *
  * That has one exception, and it shapes this file: an op whose failure rvd
  * treats as fatal cannot be absent, however little the hardware has to do for
@@ -95,6 +95,10 @@ int hal_fs_set_channel_attr(void *ctx, int chn, const rss_fs_config_t *cfg);
 int hal_fs_destroy_channel(void *ctx, int chn);
 int hal_fs_enable_channel(void *ctx, int chn);
 int hal_fs_disable_channel(void *ctx, int chn);
+int hal_fs_get_frame(void *ctx, int chn, void **frame_data, rss_frame_info_t *info);
+int hal_fs_release_frame(void *ctx, int chn, void *frame_data);
+int hal_fs_set_frame_depth(void *ctx, int chn, int depth);
+int hal_fs_get_frame_depth(void *ctx, int chn, int *depth);
 
 /* ── Encoder: VENC (infinity6c/hal_encoder.c) ── */
 
@@ -232,6 +236,7 @@ static int hal_init(void *ctx, const rss_multi_sensor_config_t *cfg)
     st->isp_nr3d_req = 1;
     for (int i = 0; i < I6C_MAX_CHN; i++) {
         st->osd_src_port[i] = -1;
+        st->fs_port_of[i] = -1;
         st->enc[i].src_port = -1;
         st->enc[i].cascade_src = -1;
         st->enc[i].fd = -1;
@@ -416,8 +421,12 @@ static int i6c_bind_collapse(infinity6c_state_t *st, const rss_cell_t *src, cons
         return RSS_ERR_INVAL;
 
     /* The direct chain, with OSD disabled. */
+    /*
+     * rvd names a framesource channel; the bind wants the SCL port behind it,
+     * which differs only for a frame-mode sub (i6c_fs_port).
+     */
     if (src->device == RSS_DEV_FS && dst->device == RSS_DEV_ENC) {
-        *port = src->group;
+        *port = i6c_fs_port(st, src->group);
         *chn = dst->group;
         return RSS_OK;
     }
@@ -430,7 +439,13 @@ static int i6c_bind_collapse(infinity6c_state_t *st, const rss_cell_t *src, cons
         if (dst->group < 0 || dst->group >= I6C_MAX_CHN)
             return RSS_ERR_INVAL;
 
-        st->osd_src_port[dst->group] = src->group;
+        {
+            int p = i6c_fs_port(st, src->group);
+
+            /* -1 is "no FS -> OSD yet". A cascade with no port of its own is -2,
+             * so the ENC step can tell the two apart. */
+            st->osd_src_port[dst->group] = p < 0 ? -2 : p;
+        }
         *collapsed = true;
         return RSS_OK;
     }
@@ -443,6 +458,10 @@ static int i6c_bind_collapse(infinity6c_state_t *st, const rss_cell_t *src, cons
         *port = st->osd_src_port[src->group];
         *chn = dst->group;
 
+        if (*port == -2) {
+            *port = -1; /* cascade, no scaler port */
+            return RSS_OK;
+        }
         if (*port < 0) {
             HAL_LOG_ERR("bind: OSD %d -> ENC %d without a preceding FS -> OSD", src->group,
                         dst->group);
@@ -477,7 +496,9 @@ static int hal_bind(void *ctx, const rss_cell_t *src, const rss_cell_t *dst)
     if (collapsed)
         return RSS_OK; /* Recorded; the OSD -> ENC step does the work. */
 
-    if (port < 0 || port >= I6C_MAX_CHN || chn < 0 || chn >= I6C_MAX_CHN)
+    /* -1 is a cascade with no scaler port (i6c_fs_port). i6c_bind_scl_to_venc
+     * turns that into VENC -> VENC. */
+    if (port < -1 || port >= I6C_MAX_CHN || chn < 0 || chn >= I6C_MAX_CHN)
         return RSS_ERR_INVAL;
     if (!st->enc[chn].created)
         return RSS_ERR_NOENT;
@@ -673,12 +694,13 @@ static const rss_hal_ops_t g_ops = {
     .fs_enable_channel = hal_fs_enable_channel,
     .fs_disable_channel = hal_fs_disable_channel,
 
-    /*
-     * VENC. fs_get_frame and its release are deliberately absent: raw frame
-     * readback means a user-facing MI_SYS output port on the scaler, which
-     * nothing in raptor asks for on this part, and RSS_HAL_CALL turns the
-     * absence into RSS_ERR_NOTSUP rather than a crash.
-     */
+    /* Raw frames, of the sub stream only (hal_rawframe.c). */
+    .fs_get_frame = hal_fs_get_frame,
+    .fs_release_frame = hal_fs_release_frame,
+    .fs_set_frame_depth = hal_fs_set_frame_depth,
+    .fs_get_frame_depth = hal_fs_get_frame_depth,
+
+    /* VENC. */
     .enc_create_channel = hal_enc_create_channel,
     .enc_destroy_channel = hal_enc_destroy_channel,
 

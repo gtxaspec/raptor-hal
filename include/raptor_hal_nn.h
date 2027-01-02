@@ -33,15 +33,18 @@ extern "C" {
 #define RSS_NN_NAME_MAX 32
 
 typedef enum {
-    RSS_NN_U8 = 0,  /* real = scale * (code - zero_point) */
-    RSS_NN_F32 = 1, /* scale 1, zero_point 0 */
+    RSS_NN_U8 = 0,   /* real = scale * (code - zero_point) */
+    RSS_NN_F32 = 1,  /* scale 1, zero_point 0 */
+    RSS_NN_NV12 = 2, /* an image input as a packed NV12 picture, U8 */
 } rss_nn_dtype_t;
 
 typedef struct {
     char name[RSS_NN_NAME_MAX];
     rss_nn_dtype_t dtype;
     int rank;
-    int dims[RSS_NN_MAX_RANK]; /* HWC (rank 3); an image input is H x W x 3, RGB */
+    /* HWC (rank 3); an image input is H x W x 3, RGB. An NV12 one has the same
+     * dims, H and W even, and H * W * 3 / 2 bytes. */
+    int dims[RSS_NN_MAX_RANK];
     float scale;
     int zero_point;
     size_t bytes;
@@ -69,8 +72,16 @@ int hal_nn_run(rss_nn_t *nn, const void *const *in, const void **out);
  * the 640x360 -> 416x320 / 320x416 sizes raptor uses). */
 typedef struct rss_nn_resize rss_nn_resize_t;
 rss_nn_resize_t *hal_nn_resize_create(int src_w, int src_h, int dst_w, int dst_h);
-int hal_nn_resize_nv12(rss_nn_resize_t *r, const uint8_t *nv12, uint8_t *rgb);
+int hal_nn_resize_nv12(rss_nn_resize_t *r, const uint8_t *nv12, uint8_t *dst);
 void hal_nn_resize_free(rss_nn_resize_t *r);
+
+/* The same for a model's image input, in the form its dtype names: RGB for
+ * U8, NV12 for NV12. hal_nn_resize_nv12 then writes input->bytes. A frame of
+ * an NV12 input's size needs no resize and can go to hal_nn_run as it is. NULL
+ * for a tensor that is no H x W x 3 image of these types and for a side of the
+ * frame or the input that is not 2 to 8192 (for RGB the input's may be 1); for
+ * NV12 every side must be even. */
+rss_nn_resize_t *hal_nn_resize_for(const rss_nn_tensor_t *input, int src_w, int src_h);
 
 /* YOLOv5-style anchor heads (the #26 decode). Thresholds, anchors and class
  * count come from param (the [motion] keys). create() checks the model's
